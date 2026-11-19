@@ -58,6 +58,10 @@
       "type": "string",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|\\+00:00)$"
     },
+    "detection_flags": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
     "payload": {
       "type": "object"
     }
