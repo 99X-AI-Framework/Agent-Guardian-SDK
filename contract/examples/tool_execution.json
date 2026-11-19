@@ -1,0 +1,23 @@
+{
+  "protocol_version": "1.0",
+  "message_id": "d4e5f6a1-b2c3-4d4e-bf5a-6b7c8d9e0f1a",
+  "run_id": "run-demo-001",
+  "step_id": "step-2",
+  "correlation_id": "corr-tool-001",
+  "parent_correlation_id": "corr-llm-001",
+  "seq": 3,
+  "event_type": "TOOL_EXECUTION",
+  "timestamp": "2026-11-18T10:30:10Z",
+  "payload": {
+    "tool_name": "search_database",
+    "provider": "langchain",
+    "arguments": {
+      "query": "agent guardian",
+      "api_key": "[REDACTED]"
+    },
+    "output_sample": "{\"results\": [\"alpha\", \"beta\", \"gamma\"], \"count\": 3}",
+    "status": "SUCCESS",
+    "duration_ms": 125,
+    "is_transport_detail": false
+  }
+}

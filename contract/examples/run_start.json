@@ -1,0 +1,12 @@
+{
+  "protocol_version": "1.0",
+  "message_id": "a1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d",
+  "run_id": "run-demo-001",
+  "step_id": "step-0",
+  "correlation_id": "corr-start-001",
+  "parent_correlation_id": null,
+  "seq": 1,
+  "event_type": "RUN_START",
+  "timestamp": "2026-11-18T10:30:00Z",
+  "payload": {}
+}
