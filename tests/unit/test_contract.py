@@ -13,8 +13,8 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "contract" / "examples"
 
 def valid_message() -> dict:
     return {
-        "protocol_version": "1.0", "message_id": "message-1", "run_id": "run-1",
-        "step_id": "step-1", "correlation_id": "correlation-1",
+        "protocol_version": "1.0", "message_id": "11111111-1111-4111-8111-111111111111", "run_id": "run-1",
+        "step_id": "step-1", "correlation_id": "22222222-2222-4222-8222-222222222222",
         "parent_correlation_id": None, "seq": 1, "event_type": "RUN_START",
         "timestamp": "2026-11-18T10:30:00Z", "payload": {},
     }

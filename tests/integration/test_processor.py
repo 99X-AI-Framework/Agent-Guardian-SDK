@@ -41,8 +41,8 @@ def test_supervisor_port_zero_processes_worker_and_exits(tmp_path):
 
 def _tool_frame(run_id: str, sequence: int) -> bytes:
     return json.dumps({
-        "protocol_version": "1.0", "message_id": f"message-{run_id}-{sequence}", "run_id": run_id,
-        "step_id": f"step-{sequence}", "correlation_id": f"correlation-{run_id}-{sequence}",
+        "protocol_version": "1.0", "message_id": f"00000000-0000-400{1 if run_id == 'run-A' else 2}-8000-00000000000{sequence}", "run_id": run_id,
+        "step_id": f"step-{sequence}", "correlation_id": f"00000000-0000-400{1 if run_id == 'run-A' else 2}-8001-00000000000{sequence}",
         "parent_correlation_id": None, "seq": sequence, "event_type": "TOOL_EXECUTION",
         "timestamp": "2026-11-18T10:30:00Z",
         "payload": {"tool_name": "search_database", "provider": "custom", "arguments": {"query": "same"}, "output_sample": "ok", "status": "SUCCESS", "duration_ms": 1, "is_transport_detail": False},

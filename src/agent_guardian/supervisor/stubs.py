@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 """
 SECRET = re.compile(r"(api[_-]?key|token|secret|password)", re.IGNORECASE)
+SECRET_VALUE = re.compile(r"(?i)(?:sk-[a-z0-9_-]{8,}|bearer\s+[a-z0-9._-]{8,}|(?:api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,}\]]+)")
 
 
 def init_db(path: str | Path) -> sqlite3.Connection:
@@ -45,6 +46,8 @@ def _redact(value: Any) -> Any:
         return {key: "[REDACTED]" if SECRET.search(key) else _redact(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_redact(item) for item in value]
+    if isinstance(value, str):
+        return SECRET_VALUE.sub("[REDACTED]", value)
     return value
 
 
@@ -59,7 +62,7 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
         canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
         preview = canonical[:200]
         arguments_hash = hashlib.sha256(canonical.encode()).hexdigest()
-        output_hash = hashlib.sha256(payload["output_sample"].encode()).hexdigest()
+        output_hash = hashlib.sha256(_redact(payload["output_sample"]).encode()).hexdigest()
     return {**{key: raw[key] for key in ("protocol_version", "message_id", "run_id", "step_id", "correlation_id", "parent_correlation_id", "seq", "event_type", "timestamp")}, "tool_name": payload["tool_name"], "provider": payload["provider"], "arguments_preview": preview[:200], "arguments_hash": arguments_hash, "output_hash": output_hash, "status": payload["status"], "duration_ms": payload["duration_ms"], "is_transport_detail": payload["is_transport_detail"], "detection_flags": []}
 
 

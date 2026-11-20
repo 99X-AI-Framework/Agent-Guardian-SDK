@@ -13,7 +13,9 @@ import threading
 import time
 
 from .processor import Processor
-from .stubs import detect, init_db, insert_event, normalize, update_run
+from .db.database import init_db, insert_event, update_run
+from .detection.exact_loop import detect
+from .normaliser.normalise import normalize
 from .tcp_server import IngestServer
 
 
