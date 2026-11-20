@@ -17,8 +17,7 @@ from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetr
 
 _PATCH_LOCK = threading.Lock()
 _IS_PATCHED = False
-_ORIGINAL_SYNC_SEND: Any = None
-_ORIGINAL_ASYNC_SEND: Any = None
+_ORIGINAL_SENDS: list[tuple[Any, Any, Any]] = []
 _ACTIVE_WORKER: Any = None
 
 _FALLBACK_LOCK = threading.Lock()
@@ -167,92 +166,118 @@ def _emit_httpx_telemetry(
     )
 
 
+def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
+    """Patch Client.send and AsyncClient.send on an httpx-compatible module (httpx or httpx2)."""
+    client_cls = getattr(mod, "Client", None)
+    async_client_cls = getattr(mod, "AsyncClient", None)
+    if client_cls is None or async_client_cls is None:
+        return None
+    if getattr(client_cls.send, "_agent_guardian_patched", False):
+        return None
+
+    orig_sync_send = client_cls.send
+    orig_async_send = async_client_cls.send
+
+    @functools.wraps(orig_sync_send)
+    def patched_sync_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            parent_corr_id = current_correlation_id.get()
+            parent_step_id = current_step_id.get()
+            start_time = time.perf_counter()
+        except Exception as exc:
+            log_telemetry_warning("Failed to initialize httpx sync telemetry", exc)
+            parent_corr_id = None
+            parent_step_id = None
+            start_time = 0.0
+
+        status = "ERROR"
+        try:
+            response = orig_sync_send(self, request, *args, **kwargs)
+            try:
+                status_code = getattr(response, "status_code", 200)
+                status = "ERROR" if isinstance(status_code, int) and status_code >= 400 else "SUCCESS"
+            except Exception:
+                status = "SUCCESS"
+            return response
+        finally:
+            try:
+                duration_ms = int((time.perf_counter() - start_time) * 1000) if start_time else 0
+                _emit_httpx_telemetry(request, status, duration_ms, parent_corr_id, parent_step_id)
+            except Exception as exc:
+                log_telemetry_warning("Failed to finalize httpx sync telemetry", exc)
+
+    @functools.wraps(orig_async_send)
+    async def patched_async_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            parent_corr_id = current_correlation_id.get()
+            parent_step_id = current_step_id.get()
+            start_time = time.perf_counter()
+        except Exception as exc:
+            log_telemetry_warning("Failed to initialize httpx async telemetry", exc)
+            parent_corr_id = None
+            parent_step_id = None
+            start_time = 0.0
+
+        status = "ERROR"
+        try:
+            response = await orig_async_send(self, request, *args, **kwargs)
+            try:
+                status_code = getattr(response, "status_code", 200)
+                status = "ERROR" if isinstance(status_code, int) and status_code >= 400 else "SUCCESS"
+            except Exception:
+                status = "SUCCESS"
+            return response
+        finally:
+            try:
+                duration_ms = int((time.perf_counter() - start_time) * 1000) if start_time else 0
+                _emit_httpx_telemetry(request, status, duration_ms, parent_corr_id, parent_step_id)
+            except Exception as exc:
+                log_telemetry_warning("Failed to finalize httpx async telemetry", exc)
+
+    setattr(patched_sync_send, "_agent_guardian_patched", True)
+    setattr(patched_async_send, "_agent_guardian_patched", True)
+
+    client_cls.send = patched_sync_send
+    async_client_cls.send = patched_async_send
+    return (mod, orig_sync_send, orig_async_send)
+
+
 def install_httpx_hook(worker: Any = None) -> None:
-    """Idempotently patch httpx.Client.send and httpx.AsyncClient.send."""
-    global _IS_PATCHED, _ORIGINAL_SYNC_SEND, _ORIGINAL_ASYNC_SEND, _ACTIVE_WORKER
+    """Idempotently patch httpx (and httpx2 if installed) Client.send and AsyncClient.send."""
+    global _IS_PATCHED, _ACTIVE_WORKER
 
     with _PATCH_LOCK:
         _ACTIVE_WORKER = worker
-        if _IS_PATCHED or getattr(httpx.Client.send, "_agent_guardian_patched", False):
-            _IS_PATCHED = True
+        if _IS_PATCHED and getattr(httpx.Client.send, "_agent_guardian_patched", False):
             return
 
-        _ORIGINAL_SYNC_SEND = httpx.Client.send
-        _ORIGINAL_ASYNC_SEND = httpx.AsyncClient.send
+        modules: list[Any] = [httpx]
+        try:
+            import httpx2  # type: ignore[import-not-found]
 
-        @functools.wraps(_ORIGINAL_SYNC_SEND)
-        def patched_sync_send(self: httpx.Client, request: httpx.Request, *args: Any, **kwargs: Any) -> httpx.Response:
-            try:
-                parent_corr_id = current_correlation_id.get()
-                parent_step_id = current_step_id.get()
-                start_time = time.perf_counter()
-            except Exception as exc:
-                log_telemetry_warning("Failed to initialize httpx sync telemetry", exc)
-                parent_corr_id = None
-                parent_step_id = None
-                start_time = 0.0
+            modules.append(httpx2)
+        except Exception:
+            pass
 
-            status = "ERROR"
-            try:
-                response = _ORIGINAL_SYNC_SEND(self, request, *args, **kwargs)
-                try:
-                    status_code = getattr(response, "status_code", 200)
-                    status = "ERROR" if isinstance(status_code, int) and status_code >= 400 else "SUCCESS"
-                except Exception:
-                    status = "SUCCESS"
-                return response
-            finally:
-                try:
-                    duration_ms = int((time.perf_counter() - start_time) * 1000) if start_time else 0
-                    _emit_httpx_telemetry(request, status, duration_ms, parent_corr_id, parent_step_id)
-                except Exception as exc:
-                    log_telemetry_warning("Failed to finalize httpx sync telemetry", exc)
+        for mod in modules:
+            record = _patch_httpx_module(mod)
+            if record is not None:
+                _ORIGINAL_SENDS.append(record)
 
-        @functools.wraps(_ORIGINAL_ASYNC_SEND)
-        async def patched_async_send(
-            self: httpx.AsyncClient, request: httpx.Request, *args: Any, **kwargs: Any
-        ) -> httpx.Response:
-            try:
-                parent_corr_id = current_correlation_id.get()
-                parent_step_id = current_step_id.get()
-                start_time = time.perf_counter()
-            except Exception as exc:
-                log_telemetry_warning("Failed to initialize httpx async telemetry", exc)
-                parent_corr_id = None
-                parent_step_id = None
-                start_time = 0.0
-
-            status = "ERROR"
-            try:
-                response = await _ORIGINAL_ASYNC_SEND(self, request, *args, **kwargs)
-                try:
-                    status_code = getattr(response, "status_code", 200)
-                    status = "ERROR" if isinstance(status_code, int) and status_code >= 400 else "SUCCESS"
-                except Exception:
-                    status = "SUCCESS"
-                return response
-            finally:
-                try:
-                    duration_ms = int((time.perf_counter() - start_time) * 1000) if start_time else 0
-                    _emit_httpx_telemetry(request, status, duration_ms, parent_corr_id, parent_step_id)
-                except Exception as exc:
-                    log_telemetry_warning("Failed to finalize httpx async telemetry", exc)
-
-        setattr(patched_sync_send, "_agent_guardian_patched", True)
-        setattr(patched_async_send, "_agent_guardian_patched", True)
-
-        httpx.Client.send = patched_sync_send  # type: ignore[method-assign]
-        httpx.AsyncClient.send = patched_async_send  # type: ignore[method-assign]
         _IS_PATCHED = True
 
 
 def uninstall_httpx_hook() -> None:
-    """Restore original httpx.Client.send and httpx.AsyncClient.send methods."""
-    global _IS_PATCHED, _ORIGINAL_SYNC_SEND, _ORIGINAL_ASYNC_SEND, _ACTIVE_WORKER
+    """Restore original Client.send and AsyncClient.send methods."""
+    global _IS_PATCHED, _ACTIVE_WORKER
 
     with _PATCH_LOCK:
-        if _IS_PATCHED and _ORIGINAL_SYNC_SEND is not None and _ORIGINAL_ASYNC_SEND is not None:
-            httpx.Client.send = _ORIGINAL_SYNC_SEND  # type: ignore[method-assign]
-            httpx.AsyncClient.send = _ORIGINAL_ASYNC_SEND  # type: ignore[method-assign]
+        while _ORIGINAL_SENDS:
+            mod, orig_sync, orig_async = _ORIGINAL_SENDS.pop()
+            try:
+                mod.Client.send = orig_sync
+                mod.AsyncClient.send = orig_async
+            except Exception:
+                pass
         _IS_PATCHED = False
         _ACTIVE_WORKER = None
