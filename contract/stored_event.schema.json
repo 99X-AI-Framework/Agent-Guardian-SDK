@@ -2,103 +2,32 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-guardian.framework/schemas/stored_event.schema.json",
   "title": "StoredEvent",
-  "description": "Schema for persisted event rows in the SQLite events table",
   "type": "object",
-  "required": [
-    "row_id",
-    "protocol_version",
-    "message_id",
-    "run_id",
-    "step_id",
-    "correlation_id",
-    "parent_correlation_id",
-    "seq",
-    "event_type",
-    "timestamp",
-    "tool_name",
-    "provider",
-    "arguments_preview",
-    "arguments_hash",
-    "output_hash",
-    "status",
-    "duration_ms",
-    "is_transport_detail",
-    "detection_flags"
-  ],
+  "required": ["row_id", "protocol_version", "message_id", "run_id", "step_id", "correlation_id", "parent_correlation_id", "seq", "event_type", "timestamp", "tool_name", "provider", "arguments_preview", "arguments_hash", "output_hash", "status", "duration_ms", "is_transport_detail", "detection_flags"],
   "properties": {
-    "row_id": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "protocol_version": {
-      "type": "string",
-      "const": "1.0"
-    },
-    "message_id": {
-      "type": "string",
-      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-    },
-    "run_id": {
-      "type": "string",
-      "minLength": 1
-    },
-    "step_id": {
-      "type": "string",
-      "minLength": 1
-    },
-    "correlation_id": {
-      "type": "string",
-      "minLength": 1
-    },
-    "parent_correlation_id": {
-      "type": ["string", "null"]
-    },
-    "seq": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "event_type": {
-      "type": "string",
-      "enum": ["RUN_START", "RUN_END", "LLM_CALL", "TOOL_EXECUTION"]
-    },
-    "timestamp": {
-      "type": "string",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|\\+00:00)$"
-    },
-    "tool_name": {
-      "type": ["string", "null"]
-    },
-    "provider": {
-      "type": "string"
-    },
-    "arguments_preview": {
-      "type": "string",
-      "maxLength": 200
-    },
-    "arguments_hash": {
-      "type": "string",
-      "pattern": "^[0-9a-fA-F]{64}$"
-    },
-    "output_hash": {
-      "type": "string",
-      "pattern": "^[0-9a-fA-F]{64}$"
-    },
-    "status": {
-      "type": "string"
-    },
-    "duration_ms": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "is_transport_detail": {
-      "type": ["integer", "boolean"]
-    },
-    "detection_flags": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    }
+    "row_id": {"type": "integer", "minimum": 1},
+    "protocol_version": {"const": "1.0"},
+    "message_id": {"type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"},
+    "run_id": {"type": "string", "minLength": 1},
+    "step_id": {"type": "string", "minLength": 1},
+    "correlation_id": {"type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"},
+    "parent_correlation_id": {"type": ["string", "null"]},
+    "seq": {"type": "integer", "minimum": 1},
+    "event_type": {"enum": ["LLM_CALL", "TOOL_EXECUTION"]},
+    "timestamp": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|\\+00:00)$"},
+    "tool_name": {"type": ["string", "null"]},
+    "provider": {"type": "string", "minLength": 1},
+    "arguments_preview": {"type": "string", "maxLength": 200},
+    "arguments_hash": {"type": ["string", "null"], "pattern": "^[0-9a-fA-F]{64}$"},
+    "output_hash": {"type": ["string", "null"], "pattern": "^[0-9a-fA-F]{64}$"},
+    "status": {"enum": ["SUCCESS", "ERROR"]},
+    "duration_ms": {"type": "integer", "minimum": 0},
+    "is_transport_detail": {"type": ["integer", "boolean"], "enum": [0, 1, true, false]},
+    "detection_flags": {"type": "array", "items": {"type": "string"}}
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "allOf": [
+    {"if": {"properties": {"event_type": {"const": "LLM_CALL"}}}, "then": {"properties": {"tool_name": {"type": "null"}, "arguments_hash": {"type": "null"}, "output_hash": {"type": "null"}}}},
+    {"if": {"properties": {"event_type": {"const": "TOOL_EXECUTION"}}}, "then": {"properties": {"tool_name": {"type": "string", "minLength": 1}, "arguments_hash": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"}, "output_hash": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"}}}}
+  ]
 }
