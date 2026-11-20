@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+from pathlib import Path
 import queue
+import subprocess
+import sys
 import time
 import uuid
 
@@ -23,6 +27,8 @@ from agent_guardian.bootstrap.hooks.langchain_callbacks import (
     uninstall_langchain_hook,
 )
 from agent_guardian.bootstrap.worker import Worker
+from agent_guardian.cli.launcher import launch_agent
+from agent_guardian.cli.main import main as cli_main
 from agent_guardian.contract import validate_worker_message
 from agent_guardian.supervisor.tcp_server import IngestServer
 
@@ -421,5 +427,101 @@ def test_worker_full_lifecycle_with_hooks_and_idempotent_shutdown():
         assert nested_http["parent_correlation_id"] == tool_exec["correlation_id"]
     finally:
         server.stop()
+
+
+def test_sitecustomize_zero_code_injection_and_env_pop():
+    received: queue.Queue[bytes] = queue.Queue(maxsize=100)
+    server = IngestServer(0, received)
+    server.start()
+    try:
+        port = server.server_address[1]
+        inject_dir = str(Path(__file__).resolve().parents[2] / "src" / "agent_guardian" / "bootstrap" / "inject")
+        env = os.environ.copy()
+        existing_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{inject_dir}{os.pathsep}{existing_py}" if existing_py else inject_dir
+        env["GUARDIAN_PORT"] = str(port)
+        env["GUARDIAN_RUN_ID"] = "run-sitecustomize-001"
+
+        # Subprocess code has ZERO agent_guardian imports and spawns its own child python process
+        code = (
+            "import os, subprocess, sys; "
+            "assert 'GUARDIAN_PORT' not in os.environ; "
+            "assert 'GUARDIAN_RUN_ID' not in os.environ; "
+            "res = subprocess.run([sys.executable, '-c', 'print(\"child-ok\")'], capture_output=True, text=True); "
+            "assert res.returncode == 0"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=10)
+        assert proc.returncode == 0, f"stderr: {proc.stderr}"
+
+        deadline = time.monotonic() + 2.0
+        messages: list[dict] = []
+        while time.monotonic() < deadline:
+            while not received.empty():
+                messages.append(json.loads(received.get_nowait().decode("utf-8")))
+            if messages and messages[-1]["event_type"] == "RUN_END":
+                break
+            time.sleep(0.01)
+
+        assert [m["event_type"] for m in messages] == ["RUN_START", "RUN_END"]
+        for msg in messages:
+            assert validate_worker_message(msg) == []
+            assert msg["run_id"] == "run-sitecustomize-001"
+    finally:
+        server.stop()
+
+
+def test_cli_launcher_end_to_end_and_exit_code_propagation(tmp_path: Path):
+    import sqlite3
+
+    db_file = tmp_path / "guardian_test.db"
+    agent_code = (
+        "from langchain_core.tools import tool\n"
+        "@tool\n"
+        "def echo_tool(msg: str) -> str:\n"
+        "    '''Echo msg.'''\n"
+        "    return msg\n"
+        "assert echo_tool.invoke({'msg': 'hello'}) == 'hello'\n"
+    )
+    exit_code = cli_main(["run", "--db", str(db_file), "--", "python", "-c", agent_code])
+    assert exit_code == 0
+    assert db_file.exists()
+
+    with sqlite3.connect(db_file) as conn:
+        runs = conn.execute("SELECT run_id, started_at, ended_at FROM runs").fetchall()
+        events = conn.execute("SELECT event_type, tool_name, status FROM events").fetchall()
+
+    assert len(runs) == 1
+    assert runs[0][1] is not None
+    assert runs[0][2] is not None
+    assert ("TOOL_EXECUTION", "echo_tool", "SUCCESS") in events
+
+    # Non-zero agent exit code must be returned unchanged
+    nonzero_code = cli_main(["run", "--db", str(db_file), "--", "python", "-c", "raise SystemExit(7)"])
+    assert nonzero_code == 7
+
+
+def test_cli_launcher_fail_open_when_supervisor_unready(tmp_path: Path, capsys):
+    db_file = tmp_path / "fail_open.db"
+
+    def hung_spawner(_db: Path) -> subprocess.Popen[str]:
+        # Spawn a child process that sleeps without printing GUARDIAN_READY
+        return subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    rc = launch_agent(
+        ["python", "-c", "print('agent-still-ran')"],
+        db_path=db_file,
+        connect_timeout=0.25,
+        supervisor_spawner=hung_spawner,
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "Coverage: UNAVAILABLE" in captured.err
+
+
 
 
