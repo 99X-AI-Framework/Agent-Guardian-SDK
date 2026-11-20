@@ -1,11 +1,8 @@
-"""Loop Agent using LangGraph and LangChain tool.
-
-Deterministic loop agent designed to trigger exact-loop anomaly detection.
-CRITICAL: NO Agent Guardian imports!
-"""
+"""An ordinary deterministic LangGraph agent that makes three identical tool calls."""
 
 import os
 import sys
+import time
 from typing import TypedDict
 
 import httpx
@@ -13,23 +10,7 @@ from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
 
 
-@tool("search_database")
-def search_database(query: str, api_key: str) -> str:
-    """Search the external database via HTTP API."""
-    dummy_api_url = os.environ.get("DUMMY_API_URL")
-    if not dummy_api_url:
-        port = os.environ.get("DUMMY_API_PORT", "9200")
-        dummy_api_url = f"http://127.0.0.1:{port}/search"
-    elif not dummy_api_url.endswith("/search"):
-        dummy_api_url = f"{dummy_api_url.rstrip('/')}/search"
-
-    response = httpx.get(
-        dummy_api_url,
-        params={"query": query},
-        headers={"Authorization": f"Bearer {api_key}"},
-        timeout=10.0,
-    )
-    return response.text
+DEFAULT_KEY = "sk-demo-test-key-1234567890abcdef"
 
 
 class LoopState(TypedDict):
@@ -38,48 +19,39 @@ class LoopState(TypedDict):
     api_key: str
 
 
+@tool
+def search_database(query: str, api_key: str) -> str:
+    """Search the local dummy API."""
+    base_url = os.environ.get("DUMMY_API_URL", "http://127.0.0.1:9200").rstrip("/")
+    response = httpx.get(f"{base_url}/search", params={"q": query}, timeout=10)
+    response.raise_for_status()
+    return response.text
+
+
 def search_again(state: LoopState) -> dict:
-    """Search node: calls @tool search_database with identical arguments."""
-    count = state.get("count", 0) + 1
-    # 3 identical calls with IDENTICAL arguments:
-    tool_input = {
-        "query": state["query"],
-        "api_key": state["api_key"],
-    }
-    search_database.invoke(tool_input)
-    return {"count": count}
+    """Make one deliberately identical direct tool invocation."""
+    search_database.invoke({"query": "agent guardian", "api_key": state["api_key"]})
+    time.sleep(float(os.environ.get("DEMO_STEP_DELAY_SEC", "1.0")))
+    return {"count": state["count"] + 1}
 
 
 def should_continue(state: LoopState) -> str:
-    """Conditional edge returning to search_again until count == 3, then END."""
-    if state["count"] >= 3:
-        return END
-    return "search_again"
+    return END if state["count"] == 3 else "search_again"
 
 
-def create_loop_graph():
+def create_graph():
     workflow = StateGraph(LoopState)
     workflow.add_node("search_again", search_again)
     workflow.add_edge(START, "search_again")
-    workflow.add_conditional_edges(
-        "search_again",
-        should_continue,
-        {"search_again": "search_again", END: END},
-    )
+    workflow.add_conditional_edges("search_again", should_continue, {"search_again": "search_again", END: END})
     return workflow.compile()
 
 
-def main():
-    api_key = os.environ.get("AGENT_API_KEY", "loop-secret-key-456")
-    app = create_loop_graph()
-    initial_state: LoopState = {
-        "count": 0,
-        "query": "agent guardian",
-        "api_key": api_key,
-    }
-    app.invoke(initial_state)
+def main() -> None:
+    api_key = os.environ.get("OPENAI_API_KEY") or DEFAULT_KEY
+    create_graph().invoke({"count": 0, "query": "agent guardian", "api_key": api_key})
     print("loop agent finished after 3 searches")
-    sys.exit(0)
+    raise SystemExit(0)
 
 
 if __name__ == "__main__":
