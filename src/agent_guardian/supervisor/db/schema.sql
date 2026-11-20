@@ -1,11 +1,3 @@
-CREATE TABLE IF NOT EXISTS runs (
-    run_id TEXT PRIMARY KEY,
-    started_at TEXT NOT NULL,
-    ended_at TEXT,
-    last_heartbeat_at TEXT,
-    dropped_count INTEGER NOT NULL DEFAULT 0
-);
-
 CREATE TABLE IF NOT EXISTS events (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     protocol_version TEXT NOT NULL,
@@ -27,3 +19,14 @@ CREATE TABLE IF NOT EXISTS events (
     is_transport_detail INTEGER NOT NULL,
     detection_flags TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_events_run_row ON events (run_id, row_id);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    last_heartbeat_at TEXT,
+    dropped_count INTEGER NOT NULL DEFAULT 0
+);
+

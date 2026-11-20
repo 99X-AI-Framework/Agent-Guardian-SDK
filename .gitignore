@@ -13,6 +13,8 @@ data/
 .venv/
 venv/
 env/
+.env
+uv.lock
 
 # Build artifacts
 build/
