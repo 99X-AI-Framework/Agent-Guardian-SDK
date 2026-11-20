@@ -1,27 +1,21 @@
-"""Dummy Search API Server.
+"""Local constant-result API for Agent Guardian demos."""
 
-Runs offline on 127.0.0.1:9200 using standard library http.server.ThreadingHTTPServer.
-Provides constant responses for /search and /health.
-"""
+from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-import sys
-from urllib.parse import urlparse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = int(os.environ.get("DUMMY_API_PORT", 9200))
+LOOPBACK_HOST = "127.0.0.1"
+SEARCH_RESPONSE = {"results": ["alpha", "beta", "gamma"], "count": 3}
 
 
 class DummyAPIHandler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        # Log format: METHOD PATH STATUS
-        status = args[1] if len(args) > 1 else "-"
-        print(f"[dummy_api] {self.command} {self.path} {status}", file=sys.stderr)
+    """Serve deterministic health and search responses."""
 
-    def _send_json(self, status: int, data: dict):
+    def _json(self, status: int, data: dict) -> None:
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -29,60 +23,48 @@ class DummyAPIHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):
+    def _handle(self) -> None:
         try:
-            parsed = urlparse(self.path)
-            if parsed.path == "/health":
-                self._send_json(200, {"ok": True})
-            elif parsed.path == "/search":
-                self._send_json(200, {"results": ["alpha", "beta", "gamma"], "count": 3})
+            path = self.path.split("?", 1)[0]
+            if path == "/health" and self.command == "GET":
+                self._json(HTTPStatus.OK, {"ok": True})
+            elif path == "/search" and self.command in {"GET", "POST"}:
+                self._json(HTTPStatus.OK, SEARCH_RESPONSE)
             else:
-                self._send_json(404, {"error": "Not found"})
-        except Exception as e:
-            print(f"[dummy_api] Error handling GET {self.path}: {e}", file=sys.stderr)
-            try:
-                self._send_json(500, {"error": str(e)})
-            except Exception:
-                pass
+                self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        except Exception:
+            self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal server error"})
 
-    def do_POST(self):
+    def do_GET(self) -> None:
+        self._handle()
+
+    def do_POST(self) -> None:
         try:
-            parsed = urlparse(self.path)
-            if parsed.path == "/search":
-                # Consume payload if present
-                content_length = int(self.headers.get("Content-Length", 0))
-                if content_length > 0:
-                    self.rfile.read(content_length)
-                self._send_json(200, {"results": ["alpha", "beta", "gamma"], "count": 3})
-            else:
-                self._send_json(404, {"error": "Not found"})
-        except Exception as e:
-            print(f"[dummy_api] Error handling POST {self.path}: {e}", file=sys.stderr)
-            try:
-                self._send_json(500, {"error": str(e)})
-            except Exception:
-                pass
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self._handle()
+        except Exception:
+            self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid request"})
+
+    def log_message(self, format: str, *args: object) -> None:
+        print(f"{self.command} {self.path} {args[1]}", flush=True)
 
 
-def create_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
-    """Create and return a ThreadingHTTPServer instance bound to 127.0.0.1."""
-    server = ThreadingHTTPServer((host, port), DummyAPIHandler)
-    server.daemon_threads = True
-    return server
+def create_server(host: str = LOOPBACK_HOST, port: int = 0) -> ThreadingHTTPServer:
+    """Create a loopback-only server; passing another host is prohibited."""
+    if host != LOOPBACK_HOST:
+        raise ValueError("dummy API server may bind only to 127.0.0.1")
+    return ThreadingHTTPServer((LOOPBACK_HOST, port), DummyAPIHandler)
 
 
-def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
-    server = create_server(host, port)
-    actual_port = server.server_address[1]
-    print(f"Dummy API Server listening on http://{host}:{actual_port}")
+def main() -> None:
+    server = create_server(port=int(os.environ.get("DUMMY_API_PORT", "9200")))
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
         server.server_close()
 
 
 if __name__ == "__main__":
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_PORT
-    run_server(port=port)
+    main()

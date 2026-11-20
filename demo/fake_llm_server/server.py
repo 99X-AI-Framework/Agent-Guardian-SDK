@@ -1,121 +1,76 @@
-"""Fake OpenAI-compatible LLM Server.
+"""Local fake OpenAI-compatible server for Agent Guardian demos."""
 
-Runs offline on 127.0.0.1:9100 using standard library http.server.ThreadingHTTPServer.
-"""
+from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-import sys
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = int(os.environ.get("FAKE_LLM_PORT", 9100))
+LOOPBACK_HOST = "127.0.0.1"
 
 
 class FakeLLMHandler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        # Log format: METHOD PATH STATUS
-        status = args[1] if len(args) > 1 else "-"
-        print(f"[fake_llm_server] {self.command} {self.path} {status}", file=sys.stderr)
+    """Serve a minimal local OpenAI chat-completions API."""
 
-    def _send_json(self, status: int, data: dict, headers: dict = None):
+    def _json(self, status: int, data: dict, headers: dict[str, str] | None = None) -> None:
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        if headers:
-            for k, v in headers.items():
-                self.send_header(k, str(v))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):
+    def do_GET(self) -> None:
         try:
             if self.path == "/health":
-                self._send_json(200, {"ok": True})
+                self._json(HTTPStatus.OK, {"ok": True})
             else:
-                self._send_json(404, {"error": "Not found"})
-        except Exception as e:
-            print(f"[fake_llm_server] Error handling GET {self.path}: {e}", file=sys.stderr)
-            try:
-                self._send_json(500, {"error": str(e)})
-            except Exception:
-                pass
+                self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        except Exception:
+            self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal server error"})
 
-    def do_POST(self):
+    def do_POST(self) -> None:
         try:
-            content_length = int(self.headers.get("Content-Length", 0))
-            raw_body = self.rfile.read(content_length) if content_length > 0 else b""
-
-            # Check fault simulation mode
-            if os.environ.get("FAKE_FAULT") == "429":
-                self._send_json(
-                    429,
-                    {"error": {"message": "Rate limit exceeded", "type": "requests", "code": 429}},
-                    headers={"Retry-After": 1},
-                )
+            if self.path != "/v1/chat/completions":
+                self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length else b"{}"
+            if os.environ.get("FAKE_FAULT") == "429":
+                self._json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "simulated rate limit"}, {"Retry-After": "1"})
+                return
+            request = json.loads(body)
+            self._json(HTTPStatus.OK, {
+                "id": "chatcmpl-fake", "object": "chat.completion",
+                "model": request.get("model"),
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "I will search for the answer."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18},
+            })
+        except Exception:
+            self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid request"})
 
-            if self.path == "/v1/chat/completions":
-                req_model = "fake-model"
-                if raw_body:
-                    try:
-                        req_data = json.loads(raw_body.decode("utf-8"))
-                        req_model = req_data.get("model", "fake-model")
-                    except Exception:
-                        pass
-
-                response_data = {
-                    "id": "chatcmpl-fake",
-                    "object": "chat.completion",
-                    "model": req_model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": "I will search for the answer.",
-                            },
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": 10,
-                        "completion_tokens": 8,
-                        "total_tokens": 18,
-                    },
-                }
-                self._send_json(200, response_data)
-            else:
-                self._send_json(404, {"error": "Not found"})
-        except Exception as e:
-            print(f"[fake_llm_server] Error handling POST {self.path}: {e}", file=sys.stderr)
-            try:
-                self._send_json(500, {"error": str(e)})
-            except Exception:
-                pass
+    def log_message(self, format: str, *args: object) -> None:
+        print(f"{self.command} {self.path} {args[1]}", flush=True)
 
 
-def create_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
-    """Create and return a ThreadingHTTPServer instance bound to 127.0.0.1."""
-    server = ThreadingHTTPServer((host, port), FakeLLMHandler)
-    server.daemon_threads = True
-    return server
+def create_server(host: str = LOOPBACK_HOST, port: int = 0) -> ThreadingHTTPServer:
+    """Create a loopback-only server; passing another host is prohibited."""
+    if host != LOOPBACK_HOST:
+        raise ValueError("fake LLM server may bind only to 127.0.0.1")
+    return ThreadingHTTPServer((LOOPBACK_HOST, port), FakeLLMHandler)
 
 
-def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
-    server = create_server(host, port)
-    actual_port = server.server_address[1]
-    print(f"Fake LLM Server listening on http://{host}:{actual_port}")
+def main() -> None:
+    server = create_server(port=int(os.environ.get("FAKE_LLM_PORT", "9100")))
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
         server.server_close()
 
 
 if __name__ == "__main__":
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_PORT
-    run_server(port=port)
+    main()
