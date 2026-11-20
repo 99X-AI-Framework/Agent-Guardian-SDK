@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import queue
+import time
 import uuid
 
 import httpx
@@ -19,7 +22,9 @@ from agent_guardian.bootstrap.hooks.langchain_callbacks import (
     run_spike_i03,
     uninstall_langchain_hook,
 )
+from agent_guardian.bootstrap.worker import Worker
 from agent_guardian.contract import validate_worker_message
+from agent_guardian.supervisor.tcp_server import IngestServer
 
 
 class _StubWorker:
@@ -295,4 +300,126 @@ def test_langchain_async_tool_and_error_reraises_unchanged():
     assert err_msg["step_id"] == "step-2"
     assert err_msg["payload"]["status"] == "ERROR"
     assert "ValueError" in err_msg["payload"]["output_sample"]
+
+
+def test_worker_build_envelope_and_monotonic_counters():
+    received: queue.Queue[bytes] = queue.Queue(maxsize=100)
+    server = IngestServer(0, received)
+    server.start()
+    try:
+        port = server.server_address[1]
+        worker = Worker(port=port, run_id="run-worker-unit")
+
+        env_start = worker.build_envelope("RUN_START", {})
+        env_hb = worker.build_envelope("HEARTBEAT", {"dropped_count": 0, "queue_depth": 0})
+        env_llm = worker.build_envelope(
+            "LLM_CALL",
+            {
+                "tool_name": None,
+                "provider": "openai",
+                "arguments": {"method": "POST", "host": "api.openai.com", "path": "/v1/chat/completions"},
+                "output_sample": "",
+                "status": "SUCCESS",
+                "duration_ms": 12,
+                "is_transport_detail": False,
+            },
+        )
+        env_end = worker.build_envelope("RUN_END", {"exit_status": 0})
+
+        for env in (env_start, env_hb, env_llm, env_end):
+            assert validate_worker_message(env) == []
+
+        assert [env_start["seq"], env_hb["seq"], env_llm["seq"], env_end["seq"]] == [1, 2, 3, 4]
+        assert env_start["step_id"] == "step-0"
+        assert env_hb["step_id"] == "step-0"
+        assert env_llm["step_id"] == "step-1"
+        assert env_end["step_id"] == "step-0"
+        worker.shutdown()
+    finally:
+        server.stop()
+
+
+def test_worker_full_lifecycle_with_hooks_and_idempotent_shutdown():
+    from langchain_core.tools import tool
+
+    received: queue.Queue[bytes] = queue.Queue(maxsize=1000)
+    server = IngestServer(0, received)
+    server.start()
+    try:
+        port = server.server_address[1]
+        worker = Worker(port=port, run_id="run-lifecycle-001", heartbeat_interval=0.05)
+        worker.start()
+        worker.start()  # Idempotent start: must not emit duplicate RUN_START
+
+        install_httpx_hook(worker)
+        install_langchain_hook(worker)
+
+        # 1. Top-level LLM call -> step-1
+        with httpx.Client(transport=_mock_transport(200)) as client:
+            client.post("https://openrouter.ai/api/v1/chat/completions", json={})
+
+        # 2. Tool call with nested HTTP transport detail -> both step-2
+        @tool
+        def search_database(query: str) -> str:
+            """Search local API."""
+            with httpx.Client(transport=_mock_transport(200)) as client:
+                return client.get("http://127.0.0.1:9200/search", params={"q": query}).text
+
+        search_database.invoke({"query": "guardian"})
+
+        # Allow at least one heartbeat to fire
+        time.sleep(0.12)
+
+        # Idempotent shutdown: second call must not emit a second RUN_END
+        worker.shutdown(exit_status=0)
+        worker.shutdown(exit_status=0)
+
+        deadline = time.monotonic() + 2.0
+        messages: list[dict] = []
+        while time.monotonic() < deadline:
+            while not received.empty():
+                messages.append(json.loads(received.get_nowait().decode("utf-8")))
+            if messages and messages[-1]["event_type"] == "RUN_END":
+                break
+            time.sleep(0.01)
+
+        assert len(messages) >= 5
+        for msg in messages:
+            assert validate_worker_message(msg) == []
+            assert msg["run_id"] == "run-lifecycle-001"
+
+        # Sequence numbers must be strictly 1..N
+        assert [m["seq"] for m in messages] == list(range(1, len(messages) + 1))
+
+        # Exactly one RUN_START at the beginning and one RUN_END at the end
+        assert messages[0]["event_type"] == "RUN_START"
+        assert messages[0]["step_id"] == "step-0"
+        assert [m["event_type"] for m in messages].count("RUN_START") == 1
+        assert messages[-1]["event_type"] == "RUN_END"
+        assert messages[-1]["step_id"] == "step-0"
+        assert messages[-1]["payload"] == {"exit_status": 0}
+        assert [m["event_type"] for m in messages].count("RUN_END") == 1
+
+        # At least one HEARTBEAT with step-0
+        heartbeats = [m for m in messages if m["event_type"] == "HEARTBEAT"]
+        assert len(heartbeats) >= 1
+        assert all(hb["step_id"] == "step-0" for hb in heartbeats)
+
+        # Top-level LLM call (step-1) + nested transport & tool (step-2)
+        llm_calls = [m for m in messages if m["event_type"] == "LLM_CALL"]
+        tool_calls = [m for m in messages if m["event_type"] == "TOOL_EXECUTION"]
+        assert len(llm_calls) == 2
+        assert len(tool_calls) == 1
+
+        top_llm = next(m for m in llm_calls if not m["payload"]["is_transport_detail"])
+        nested_http = next(m for m in llm_calls if m["payload"]["is_transport_detail"])
+        tool_exec = tool_calls[0]
+
+        assert top_llm["step_id"] == "step-1"
+        assert tool_exec["step_id"] == "step-2"
+        assert nested_http["step_id"] == "step-2"
+        assert nested_http["parent_correlation_id"] == tool_exec["correlation_id"]
+    finally:
+        server.stop()
+
 

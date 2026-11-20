@@ -1,0 +1,184 @@
+"""In-process Worker lifecycle controller for Agent Guardian telemetry."""
+
+from __future__ import annotations
+
+import atexit
+from datetime import datetime, timezone
+import threading
+from typing import Any
+import uuid
+
+from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
+from agent_guardian.bootstrap.sender import Sender
+
+
+LIFECYCLE_EVENTS = {"RUN_START", "RUN_END", "HEARTBEAT"}
+
+
+class Worker:
+    """Owns monotonic seq/step_id counters, v1.0 envelope construction, and lifecycle events."""
+
+    def __init__(
+        self,
+        port: int,
+        run_id: str,
+        *,
+        heartbeat_interval: float = 5.0,
+        sender: Sender | None = None,
+    ) -> None:
+        self.port = int(port)
+        self.run_id = str(run_id)
+        self.heartbeat_interval = float(heartbeat_interval)
+        self.sender = sender if sender is not None else Sender(port=self.port)
+
+        self._counter_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._seq = 0
+        self._step = 0
+
+        self._started = False
+        self._shutdown_done = False
+        self._stop_event = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
+
+    def next_seq(self) -> int:
+        """Return the next thread-safe monotonic sequence number (1, 2, ...)."""
+        with self._counter_lock:
+            self._seq += 1
+            return self._seq
+
+    def next_step_id(self) -> str:
+        """Return the next thread-safe monotonic top-level step_id ('step-1', 'step-2', ...)."""
+        with self._counter_lock:
+            self._step += 1
+            return f"step-{self._step}"
+
+    def build_envelope(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        step_id: str | None = None,
+        correlation_id: str | None = None,
+        parent_correlation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a 10-field frozen v1.0 contract worker message envelope."""
+        if step_id is None:
+            resolved_step_id = "step-0" if event_type in LIFECYCLE_EVENTS else self.next_step_id()
+        else:
+            resolved_step_id = str(step_id)
+
+        resolved_corr_id = str(correlation_id) if correlation_id else str(uuid.uuid4())
+        seq = self.next_seq()
+        timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+        return {
+            "protocol_version": "1.0",
+            "message_id": str(uuid.uuid4()),
+            "run_id": self.run_id,
+            "step_id": resolved_step_id,
+            "correlation_id": resolved_corr_id,
+            "parent_correlation_id": parent_correlation_id,
+            "seq": seq,
+            "event_type": event_type,
+            "timestamp": timestamp,
+            "payload": payload,
+        }
+
+    @safe_telemetry
+    def emit(
+        self,
+        message_or_event_type: dict[str, Any] | str,
+        payload: dict[str, Any] | None = None,
+        *,
+        step_id: str | None = None,
+        correlation_id: str | None = None,
+        parent_correlation_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Enqueue an existing envelope dict or build and enqueue a new event envelope."""
+        if isinstance(message_or_event_type, dict):
+            envelope = message_or_event_type
+        else:
+            envelope = self.build_envelope(
+                event_type=message_or_event_type,
+                payload=payload if payload is not None else {},
+                step_id=step_id,
+                correlation_id=correlation_id,
+                parent_correlation_id=parent_correlation_id,
+            )
+        self.sender.enqueue(envelope)
+        return envelope
+
+    @safe_telemetry
+    def emit_heartbeat(self) -> dict[str, Any] | None:
+        """Build and enqueue a HEARTBEAT lifecycle message with current queue telemetry."""
+        payload = {
+            "dropped_count": self.sender.dropped_count,
+            "queue_depth": self.sender.queue_depth,
+        }
+        envelope = self.build_envelope("HEARTBEAT", payload, step_id="step-0")
+        self.sender.enqueue(envelope)
+        return envelope
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop_event.wait(timeout=self.heartbeat_interval):
+            if self._stop_event.is_set():
+                break
+            try:
+                self.emit_heartbeat()
+            except Exception as exc:
+                log_telemetry_warning("Heartbeat emission failed", exc)
+
+    @safe_telemetry
+    def start(self) -> Worker:
+        """Idempotently emit RUN_START, launch the 5s heartbeat daemon, and register atexit shutdown."""
+        with self._lifecycle_lock:
+            if self._started or self._shutdown_done:
+                return self
+            self._started = True
+
+        self.sender.start()
+        run_start_msg = self.build_envelope("RUN_START", {}, step_id="step-0")
+        self.sender.enqueue(run_start_msg)
+
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop,
+            name="agent-guardian-heartbeat",
+            daemon=True,
+        )
+        self._heartbeat_thread.start()
+
+        try:
+            atexit.register(self.shutdown)
+        except Exception as exc:
+            log_telemetry_warning("Failed to register atexit shutdown handler", exc)
+
+        return self
+
+    @safe_telemetry
+    def shutdown(self, exit_status: int = 0) -> None:
+        """Idempotently stop heartbeats, build RUN_END once, and flush sender within 2.0s."""
+        with self._lifecycle_lock:
+            if self._shutdown_done:
+                return
+            self._shutdown_done = True
+
+        self._stop_event.set()
+        try:
+            atexit.unregister(self.shutdown)
+        except Exception:
+            pass
+
+        hb_thread = self._heartbeat_thread
+        if hb_thread is not None and hb_thread.is_alive() and threading.current_thread() is not hb_thread:
+            try:
+                hb_thread.join(timeout=0.2)
+            except Exception:
+                pass
+
+        run_end_msg = self.build_envelope(
+            "RUN_END",
+            {"exit_status": int(exit_status)},
+            step_id="step-0",
+        )
+        self.sender.flush(timeout=2.0, final_message=run_end_msg)
