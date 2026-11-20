@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 
 REQUIRED_ENVELOPE_FIELDS = (
@@ -10,11 +11,21 @@ REQUIRED_ENVELOPE_FIELDS = (
 )
 EVENT_TYPES = {"RUN_START", "RUN_END", "HEARTBEAT", "LLM_CALL", "TOOL_EXECUTION"}
 STATUSES = {"SUCCESS", "ERROR"}
+LLM_PROVIDERS = {"openrouter", "openai", "local", "httpx"}
 
 
 def _is_int(v: Any) -> bool:
     """Return whether *v* is an integer but not a boolean."""
     return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_uuid4(v: Any) -> bool:
+    if not isinstance(v, str):
+        return False
+    try:
+        return UUID(v).version == 4
+    except ValueError:
+        return False
 
 
 def _is_iso8601_utc(v: Any) -> bool:
@@ -42,9 +53,12 @@ def validate_worker_message(d: dict) -> list[str]:
 
     if d["protocol_version"] != "1.0":
         errors.append("protocol_version must be string '1.0'")
-    for field in ("message_id", "run_id", "step_id", "correlation_id", "timestamp"):
+    for field in ("run_id", "step_id", "timestamp"):
         if not isinstance(d[field], str) or not d[field]:
             errors.append(f"{field} must be a non-empty string")
+    for field in ("message_id", "correlation_id"):
+        if not _is_uuid4(d[field]):
+            errors.append(f"{field} must be a UUID v4 string")
     if d["parent_correlation_id"] is not None and not isinstance(d["parent_correlation_id"], str):
         errors.append("parent_correlation_id must be string or None")
     if not _is_int(d["seq"]) or d["seq"] < 1:
@@ -94,6 +108,10 @@ def validate_worker_message(d: dict) -> list[str]:
         else:
             if payload.get("tool_name") is not None:
                 errors.append("LLM_CALL payload 'tool_name' must be None (null)")
+            if payload.get("provider") not in LLM_PROVIDERS:
+                errors.append("LLM_CALL payload 'provider' must be openrouter, openai, local, or httpx")
+            if payload.get("output_sample") != "":
+                errors.append("LLM_CALL payload 'output_sample' must be an empty string")
             arguments = payload.get("arguments")
             if isinstance(arguments, dict):
                 for field in ("method", "host", "path"):

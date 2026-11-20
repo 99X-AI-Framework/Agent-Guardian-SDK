@@ -13,6 +13,11 @@ from langgraph.graph import END, START, StateGraph
 DEFAULT_KEY = "sk-demo-test-key-1234567890abcdef"
 
 
+def _search_url() -> str:
+    base_url = os.environ.get("DUMMY_API_URL", "http://127.0.0.1:9200").rstrip("/")
+    return base_url if base_url.endswith("/search") else f"{base_url}/search"
+
+
 class LoopState(TypedDict):
     count: int
     query: str
@@ -22,8 +27,7 @@ class LoopState(TypedDict):
 @tool
 def search_database(query: str, api_key: str) -> str:
     """Search the local dummy API."""
-    base_url = os.environ.get("DUMMY_API_URL", "http://127.0.0.1:9200").rstrip("/")
-    response = httpx.get(f"{base_url}/search", params={"q": query}, timeout=10)
+    response = httpx.get(_search_url(), params={"q": query}, timeout=10)
     response.raise_for_status()
     return response.text
 

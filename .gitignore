@@ -3,9 +3,11 @@ __pycache__/
 *.pyo
 *.pyd
 .pytest_cache/
+data/
 *.db
 *.db-wal
 *.db-shm
+.env
 
 # Virtual environments
 .venv/

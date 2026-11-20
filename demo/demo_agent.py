@@ -15,6 +15,11 @@ DEFAULT_KEY = "sk-demo-test-key-1234567890abcdef"
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 
 
+def _search_url() -> str:
+    base_url = os.environ.get("DUMMY_API_URL", "http://127.0.0.1:9200").rstrip("/")
+    return base_url if base_url.endswith("/search") else f"{base_url}/search"
+
+
 class AgentState(TypedDict, total=False):
     query: str
     api_key: str
@@ -25,8 +30,7 @@ class AgentState(TypedDict, total=False):
 @tool
 def search_database(query: str, api_key: str) -> str:
     """Search the demo API for a query."""
-    base_url = os.environ.get("DUMMY_API_URL", "http://127.0.0.1:9200").rstrip("/")
-    response = httpx.get(f"{base_url}/search", params={"q": query}, timeout=10)
+    response = httpx.get(_search_url(), params={"q": query}, timeout=10)
     response.raise_for_status()
     return response.text
 
