@@ -1,414 +1,88 @@
-"""Deterministically generate fixtures/sample_events.jsonl.
+"""Generate the explicitly tagged 21-line replay fixture."""
 
-Generates exactly 21 records across 3 runs:
-1. normal-001: standard execution flow (RUN_START, HEARTBEAT, LLM, TOOL, HEARTBEAT, LLM, RUN_END)
-2. loop-001: loop condition (RUN_START, HEARTBEAT, 3x identical TOOL with 'alpha', flagged on 3rd, HEARTBEAT, RUN_END)
-3. nohb-001: unhealthy run that stops sending heartbeats (RUN_START, HEARTBEAT, LLM, TOOL, HEARTBEAT, LLM, TOOL - no RUN_END)
-"""
+from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 
 
-OUTPUT_FILE = Path(__file__).resolve().parent / "sample_events.jsonl"
+OUTPUT_FILE = Path(__file__).with_name("sample_events.jsonl")
+HASH_A = "a" * 64
+HASH_B = "b" * 64
 
 
-def generate_events():
-    events = []
-
-    # -------------------------------------------------------------
-    # Run 1: normal-001 (7 events)
-    # -------------------------------------------------------------
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000001",
-        "run_id": "normal-001",
-        "step_id": "step-0",
-        "correlation_id": "corr-norm-001",
-        "parent_correlation_id": None,
-        "seq": 1,
-        "event_type": "RUN_START",
-        "timestamp": "2026-11-18T10:00:00Z",
-        "payload": {},
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000002",
-        "run_id": "normal-001",
-        "step_id": "step-1",
-        "correlation_id": "corr-norm-002",
-        "parent_correlation_id": None,
-        "seq": 2,
-        "event_type": "HEARTBEAT",
-        "timestamp": "2026-11-18T10:00:05Z",
-        "payload": {"dropped_count": 0, "queue_depth": 0},
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000003",
-        "run_id": "normal-001",
-        "step_id": "step-2",
-        "correlation_id": "corr-norm-003",
-        "parent_correlation_id": None,
-        "seq": 3,
-        "event_type": "LLM_CALL",
-        "timestamp": "2026-11-18T10:00:07Z",
-        "payload": {
-            "tool_name": None,
-            "provider": "openai",
-            "arguments": {"prompt": "Find population of Tokyo"},
-            "output_sample": "I need to call search_database for Tokyo population.",
-            "status": "SUCCESS",
-            "duration_ms": 320,
-            "is_transport_detail": False,
-        },
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000004",
-        "run_id": "normal-001",
-        "step_id": "step-3",
-        "correlation_id": "corr-norm-004",
-        "parent_correlation_id": "corr-norm-003",
-        "seq": 4,
-        "event_type": "TOOL_EXECUTION",
-        "timestamp": "2026-11-18T10:00:09Z",
-        "payload": {
-            "tool_name": "search_database",
-            "provider": "langchain",
-            "arguments": {"query": "Tokyo population", "api_key": "[REDACTED]"},
-            "output_sample": "Tokyo population is approximately 14 million.",
-            "status": "SUCCESS",
-            "duration_ms": 150,
-            "is_transport_detail": False,
-        },
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000005",
-        "run_id": "normal-001",
-        "step_id": "step-4",
-        "correlation_id": "corr-norm-005",
-        "parent_correlation_id": None,
-        "seq": 5,
-        "event_type": "HEARTBEAT",
-        "timestamp": "2026-11-18T10:00:10Z",
-        "payload": {"dropped_count": 0, "queue_depth": 0},
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000006",
-        "run_id": "normal-001",
-        "step_id": "step-5",
-        "correlation_id": "corr-norm-006",
-        "parent_correlation_id": None,
-        "seq": 6,
-        "event_type": "LLM_CALL",
-        "timestamp": "2026-11-18T10:00:12Z",
-        "payload": {
-            "tool_name": None,
-            "provider": "openai",
-            "arguments": {"prompt": "Summarize result"},
-            "output_sample": "Tokyo's population is around 14 million people.",
-            "status": "SUCCESS",
-            "duration_ms": 280,
-            "is_transport_detail": False,
-        },
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000007",
-        "run_id": "normal-001",
-        "step_id": "step-6",
-        "correlation_id": "corr-norm-007",
-        "parent_correlation_id": None,
-        "seq": 7,
-        "event_type": "RUN_END",
-        "timestamp": "2026-11-18T10:00:15Z",
-        "payload": {"exit_status": 0},
-        "detection_flags": [],
-    })
-
-    # -------------------------------------------------------------
-    # Run 2: loop-001 (7 events)
-    # -------------------------------------------------------------
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000008",
-        "run_id": "loop-001",
-        "step_id": "step-0",
-        "correlation_id": "corr-loop-001",
-        "parent_correlation_id": None,
-        "seq": 1,
-        "event_type": "RUN_START",
-        "timestamp": "2026-11-18T10:05:00Z",
-        "payload": {},
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000009",
-        "run_id": "loop-001",
-        "step_id": "step-1",
-        "correlation_id": "corr-loop-002",
-        "parent_correlation_id": None,
-        "seq": 2,
-        "event_type": "HEARTBEAT",
-        "timestamp": "2026-11-18T10:05:05Z",
-        "payload": {"dropped_count": 0, "queue_depth": 0},
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000010",
-        "run_id": "loop-001",
-        "step_id": "step-2",
-        "correlation_id": "corr-loop-003",
-        "parent_correlation_id": None,
-        "seq": 3,
-        "event_type": "TOOL_EXECUTION",
-        "timestamp": "2026-11-18T10:05:06Z",
-        "payload": {
-            "tool_name": "search_database",
-            "provider": "langchain",
-            "arguments": {"query": "alpha", "api_key": "[REDACTED]"},
-            "output_sample": "{\"results\": [\"alpha\", \"beta\", \"gamma\"]}",
-            "status": "SUCCESS",
-            "duration_ms": 110,
-            "is_transport_detail": False,
-        },
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000011",
-        "run_id": "loop-001",
-        "step_id": "step-3",
-        "correlation_id": "corr-loop-004",
-        "parent_correlation_id": None,
-        "seq": 4,
-        "event_type": "TOOL_EXECUTION",
-        "timestamp": "2026-11-18T10:05:07Z",
-        "payload": {
-            "tool_name": "search_database",
-            "provider": "langchain",
-            "arguments": {"query": "alpha", "api_key": "[REDACTED]"},
-            "output_sample": "{\"results\": [\"alpha\", \"beta\", \"gamma\"]}",
-            "status": "SUCCESS",
-            "duration_ms": 105,
-            "is_transport_detail": False,
-        },
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000012",
-        "run_id": "loop-001",
-        "step_id": "step-4",
-        "correlation_id": "corr-loop-005",
-        "parent_correlation_id": None,
-        "seq": 5,
-        "event_type": "HEARTBEAT",
-        "timestamp": "2026-11-18T10:05:10Z",
-        "payload": {"dropped_count": 0, "queue_depth": 0},
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000013",
-        "run_id": "loop-001",
-        "step_id": "step-5",
-        "correlation_id": "corr-loop-006",
-        "parent_correlation_id": None,
-        "seq": 6,
-        "event_type": "TOOL_EXECUTION",
-        "timestamp": "2026-11-18T10:05:11Z",
-        "payload": {
-            "tool_name": "search_database",
-            "provider": "langchain",
-            "arguments": {"query": "alpha", "api_key": "[REDACTED]"},
-            "output_sample": "{\"results\": [\"alpha\", \"beta\", \"gamma\"]}",
-            "status": "SUCCESS",
-            "duration_ms": 108,
-            "is_transport_detail": False,
-        },
-        "detection_flags": ["EXACT_LOOP"],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000014",
-        "run_id": "loop-001",
-        "step_id": "step-6",
-        "correlation_id": "corr-loop-007",
-        "parent_correlation_id": None,
-        "seq": 7,
-        "event_type": "RUN_END",
-        "timestamp": "2026-11-18T10:05:15Z",
-        "payload": {"exit_status": 0},
-        "detection_flags": [],
-    })
-
-    # -------------------------------------------------------------
-    # Run 3: nohb-001 (7 events - no RUN_END, halts heartbeats)
-    # -------------------------------------------------------------
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000015",
-        "run_id": "nohb-001",
-        "step_id": "step-0",
-        "correlation_id": "corr-nohb-001",
-        "parent_correlation_id": None,
-        "seq": 1,
-        "event_type": "RUN_START",
-        "timestamp": "2026-11-18T10:10:00Z",
-        "payload": {},
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000016",
-        "run_id": "nohb-001",
-        "step_id": "step-1",
-        "correlation_id": "corr-nohb-002",
-        "parent_correlation_id": None,
-        "seq": 2,
-        "event_type": "HEARTBEAT",
-        "timestamp": "2026-11-18T10:10:05Z",
-        "payload": {"dropped_count": 0, "queue_depth": 0},
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000017",
-        "run_id": "nohb-001",
-        "step_id": "step-2",
-        "correlation_id": "corr-nohb-003",
-        "parent_correlation_id": None,
-        "seq": 3,
-        "event_type": "LLM_CALL",
-        "timestamp": "2026-11-18T10:10:08Z",
-        "payload": {
-            "tool_name": None,
-            "provider": "openai",
-            "arguments": {"prompt": "Initial prompt"},
-            "output_sample": "Searching for first result",
-            "status": "SUCCESS",
-            "duration_ms": 250,
-            "is_transport_detail": False,
-        },
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000018",
-        "run_id": "nohb-001",
-        "step_id": "step-3",
-        "correlation_id": "corr-nohb-004",
-        "parent_correlation_id": "corr-nohb-003",
-        "seq": 4,
-        "event_type": "TOOL_EXECUTION",
-        "timestamp": "2026-11-18T10:10:10Z",
-        "payload": {
-            "tool_name": "search_database",
-            "provider": "langchain",
-            "arguments": {"query": "long task", "api_key": "[REDACTED]"},
-            "output_sample": "In progress...",
-            "status": "SUCCESS",
-            "duration_ms": 190,
-            "is_transport_detail": False,
-        },
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000019",
-        "run_id": "nohb-001",
-        "step_id": "step-4",
-        "correlation_id": "corr-nohb-005",
-        "parent_correlation_id": None,
-        "seq": 5,
-        "event_type": "HEARTBEAT",
-        "timestamp": "2026-11-18T10:10:15Z",
-        "payload": {"dropped_count": 0, "queue_depth": 0},
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000020",
-        "run_id": "nohb-001",
-        "step_id": "step-5",
-        "correlation_id": "corr-nohb-006",
-        "parent_correlation_id": None,
-        "seq": 6,
-        "event_type": "LLM_CALL",
-        "timestamp": "2026-11-18T10:10:18Z",
-        "payload": {
-            "tool_name": None,
-            "provider": "openai",
-            "arguments": {"prompt": "Next step"},
-            "output_sample": "Running another tool call",
-            "status": "SUCCESS",
-            "duration_ms": 300,
-            "is_transport_detail": False,
-        },
-        "detection_flags": [],
-    })
-
-    events.append({
-        "protocol_version": "1.0",
-        "message_id": "00000000-0000-4000-8000-000000000021",
-        "run_id": "nohb-001",
-        "step_id": "step-6",
-        "correlation_id": "corr-nohb-007",
-        "parent_correlation_id": "corr-nohb-006",
-        "seq": 7,
-        "event_type": "TOOL_EXECUTION",
-        "timestamp": "2026-11-18T10:10:20Z",
-        "payload": {
-            "tool_name": "search_database",
-            "provider": "langchain",
-            "arguments": {"query": "long task 2", "api_key": "[REDACTED]"},
-            "output_sample": "Done.",
-            "status": "SUCCESS",
-            "duration_ms": 140,
-            "is_transport_detail": False,
-        },
-        "detection_flags": [],
-    })
-
-    return events
+def _timestamp(base: datetime, seconds: int) -> str:
+    return (base + timedelta(seconds=seconds)).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def main():
-    events = generate_events()
-    OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-        for ev in events:
-            f.write(json.dumps(ev) + "\n")
-    print(f"Generated {len(events)} sample events to {OUTPUT_FILE}")
+def _lifecycle(event_type: str, run_id: str, timestamp: str, payload: dict) -> dict:
+    return {"record_kind": "run_lifecycle", "event_type": event_type, "run_id": run_id, "timestamp": timestamp, "payload": payload}
+
+
+def _stored(run_id: str, seq: int, event_type: str, timestamp: str, *, correlation_id: str, parent: str | None = None, tool_name: str | None = None, provider: str = "langchain", preview: str = "{}", arguments_hash: str | None = HASH_A, output_hash: str | None = HASH_B, transport: bool = False, flags: list[str] | None = None) -> dict:
+    """Build a stored-event record excluding its database-assigned row_id."""
+    run_code = {"normal-001": 1, "loop-001": 2, "nohb-001": 3}[run_id]
+    return {"record_kind": "stored_event", "data": {
+        "protocol_version": "1.0", "message_id": f"00000000-0000-4000-8000-{run_code:04d}{seq:08d}",
+        "run_id": run_id, "step_id": f"step-{seq}", "correlation_id": correlation_id,
+        "parent_correlation_id": parent, "seq": seq, "event_type": event_type,
+        "timestamp": timestamp, "tool_name": tool_name, "provider": provider,
+        "arguments_preview": preview[:200], "arguments_hash": arguments_hash,
+        "output_hash": output_hash, "status": "SUCCESS", "duration_ms": 25 + seq,
+        "is_transport_detail": transport, "detection_flags": flags or [],
+    }}
+
+
+def _transport(run_id: str, seq: int, timestamp: str, parent: str, provider: str = "local") -> dict:
+    run_code = {"normal-001": 1, "loop-001": 2, "nohb-001": 3}[run_id]
+    correlation = f"00000000-0000-4000-8001-{run_code:04d}{seq:08d}"
+    return _stored(run_id, seq, "LLM_CALL", timestamp, correlation_id=correlation, parent=parent, provider=provider, preview="GET 127.0.0.1 /search", arguments_hash=None, output_hash=None, transport=True)
+
+
+def generate_events(now: datetime | None = None) -> list[dict]:
+    """Return the 21 tagged records; ``now`` makes tests deterministic."""
+    now = now or datetime.now(timezone.utc)
+    normal = now - timedelta(minutes=3)
+    loop = now - timedelta(minutes=2)
+    nohb = now - timedelta(seconds=30)
+    records: list[dict] = []
+
+    # normal-001: 9 records
+    records += [
+        _lifecycle("RUN_START", "normal-001", _timestamp(normal, 0), {}),
+        _lifecycle("HEARTBEAT", "normal-001", _timestamp(normal, 1), {"dropped_count": 0, "queue_depth": 0}),
+        _stored("normal-001", 3, "LLM_CALL", _timestamp(normal, 2), correlation_id="00000000-0000-4000-8001-000100000003", provider="openrouter", preview="POST openrouter.ai /api/v1/chat/completions", arguments_hash=None, output_hash=None),
+        _stored("normal-001", 4, "TOOL_EXECUTION", _timestamp(normal, 3), correlation_id="00000000-0000-4000-8001-000100000004", tool_name="search_database", preview='{"api_key":"[REDACTED]","query":"agent guardian"}'),
+        _transport("normal-001", 5, _timestamp(normal, 4), "00000000-0000-4000-8001-000100000004"),
+        _lifecycle("HEARTBEAT", "normal-001", _timestamp(normal, 5), {"dropped_count": 0, "queue_depth": 0}),
+        _stored("normal-001", 7, "LLM_CALL", _timestamp(normal, 6), correlation_id="00000000-0000-4000-8001-000100000007", provider="openrouter", preview="POST openrouter.ai /api/v1/chat/completions", arguments_hash=None, output_hash=None),
+        _lifecycle("HEARTBEAT", "normal-001", _timestamp(normal, 7), {"dropped_count": 0, "queue_depth": 0}),
+        _lifecycle("RUN_END", "normal-001", _timestamp(normal, 8), {"exit_status": 0}),
+    ]
+
+    # loop-001: 9 records; all tools intentionally have the same hashes.
+    records += [_lifecycle("RUN_START", "loop-001", _timestamp(loop, 0), {}), _lifecycle("HEARTBEAT", "loop-001", _timestamp(loop, 1), {"dropped_count": 0, "queue_depth": 0})]
+    for index, seq in enumerate((3, 5, 7), start=1):
+        correlation = f"00000000-0000-4000-8002-000{index}0000000{seq}"
+        records.append(_stored("loop-001", seq, "TOOL_EXECUTION", _timestamp(loop, seq), correlation_id=correlation, tool_name="search_database", preview='{"api_key":"[REDACTED]","query":"alpha"}', flags=["EXACT_LOOP"] if index == 3 else []))
+        records.append(_transport("loop-001", seq + 1, _timestamp(loop, seq + 1), correlation))
+    records.append(_lifecycle("RUN_END", "loop-001", _timestamp(loop, 9), {"exit_status": 0}))
+
+    # nohb-001: one heartbeat is deliberately 30 seconds behind this run's event.
+    records += [
+        _lifecycle("RUN_START", "nohb-001", _timestamp(nohb, 0), {}),
+        _lifecycle("HEARTBEAT", "nohb-001", _timestamp(nohb, 0), {"dropped_count": 0, "queue_depth": 0}),
+        _stored("nohb-001", 3, "TOOL_EXECUTION", _timestamp(nohb, 20), correlation_id="00000000-0000-4000-8003-000300000003", tool_name="search_database", preview='{"api_key":"[REDACTED]","query":"stale worker"}'),
+    ]
+    assert len(records) == 21
+    return records
+
+
+def main() -> None:
+    records = generate_events()
+    OUTPUT_FILE.write_text("".join(json.dumps(record, separators=(",", ":")) + "\n" for record in records), encoding="utf-8")
+    print(f"Generated {len(records)} records in {OUTPUT_FILE}")
 
 
 if __name__ == "__main__":
