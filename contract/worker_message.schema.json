@@ -2,180 +2,26 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-guardian.framework/schemas/worker_message.schema.json",
   "title": "WorkerMessage",
-  "description": "Schema for IPC messages sent from agent worker to supervisor",
   "type": "object",
-  "required": [
-    "protocol_version",
-    "message_id",
-    "run_id",
-    "step_id",
-    "correlation_id",
-    "parent_correlation_id",
-    "seq",
-    "event_type",
-    "timestamp",
-    "payload"
-  ],
+  "required": ["protocol_version", "message_id", "run_id", "step_id", "correlation_id", "parent_correlation_id", "seq", "event_type", "timestamp", "payload"],
   "properties": {
-    "protocol_version": {
-      "type": "string",
-      "const": "1.0"
-    },
-    "message_id": {
-      "type": "string",
-      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-    },
-    "run_id": {
-      "type": "string",
-      "minLength": 1
-    },
-    "step_id": {
-      "type": "string",
-      "minLength": 1
-    },
-    "correlation_id": {
-      "type": "string",
-      "minLength": 1
-    },
-    "parent_correlation_id": {
-      "type": ["string", "null"]
-    },
-    "seq": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "event_type": {
-      "type": "string",
-      "enum": [
-        "RUN_START",
-        "RUN_END",
-        "HEARTBEAT",
-        "LLM_CALL",
-        "TOOL_EXECUTION"
-      ]
-    },
-    "timestamp": {
-      "type": "string",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|\\+00:00)$"
-    },
-    "detection_flags": {
-      "type": "array",
-      "items": { "type": "string" }
-    },
-    "payload": {
-      "type": "object"
-    }
+    "protocol_version": {"const": "1.0"},
+    "message_id": {"type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"},
+    "run_id": {"type": "string", "minLength": 1},
+    "step_id": {"type": "string", "minLength": 1},
+    "correlation_id": {"type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"},
+    "parent_correlation_id": {"type": ["string", "null"]},
+    "seq": {"type": "integer", "minimum": 1},
+    "event_type": {"enum": ["RUN_START", "RUN_END", "HEARTBEAT", "LLM_CALL", "TOOL_EXECUTION"]},
+    "timestamp": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|\\+00:00)$"},
+    "payload": {"type": "object"}
   },
   "additionalProperties": false,
   "allOf": [
-    {
-      "if": {
-        "properties": { "event_type": { "const": "RUN_START" } }
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "type": "object",
-            "maxProperties": 0
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": { "event_type": { "const": "RUN_END" } }
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "type": "object",
-            "properties": {
-              "exit_status": { "type": "integer" }
-            },
-            "additionalProperties": false
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": { "event_type": { "const": "HEARTBEAT" } }
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "type": "object",
-            "required": ["dropped_count", "queue_depth"],
-            "properties": {
-              "dropped_count": { "type": "integer", "minimum": 0 },
-              "queue_depth": { "type": "integer", "minimum": 0 }
-            },
-            "additionalProperties": false
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": { "event_type": { "const": "TOOL_EXECUTION" } }
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "type": "object",
-            "required": [
-              "tool_name",
-              "provider",
-              "arguments",
-              "output_sample",
-              "status",
-              "duration_ms",
-              "is_transport_detail"
-            ],
-            "properties": {
-              "tool_name": { "type": "string", "minLength": 1 },
-              "provider": { "type": "string", "minLength": 1 },
-              "arguments": { "type": "object" },
-              "output_sample": { "type": "string" },
-              "status": { "type": "string", "enum": ["SUCCESS", "ERROR"] },
-              "duration_ms": { "type": "integer", "minimum": 0 },
-              "is_transport_detail": { "type": "boolean" }
-            },
-            "additionalProperties": false
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": { "event_type": { "const": "LLM_CALL" } }
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "type": "object",
-            "required": [
-              "tool_name",
-              "provider",
-              "arguments",
-              "output_sample",
-              "status",
-              "duration_ms",
-              "is_transport_detail"
-            ],
-            "properties": {
-              "tool_name": { "type": "null" },
-              "provider": { "type": "string", "minLength": 1 },
-              "arguments": { "type": "object" },
-              "output_sample": { "type": "string" },
-              "status": { "type": "string", "enum": ["SUCCESS", "ERROR"] },
-              "duration_ms": { "type": "integer", "minimum": 0 },
-              "is_transport_detail": { "type": "boolean" }
-            },
-            "additionalProperties": false
-          }
-        }
-      }
-    }
+    {"if": {"properties": {"event_type": {"const": "RUN_START"}}}, "then": {"properties": {"payload": {"maxProperties": 0}}}},
+    {"if": {"properties": {"event_type": {"const": "RUN_END"}}}, "then": {"properties": {"payload": {"properties": {"exit_status": {"type": "integer"}}, "additionalProperties": false}}}},
+    {"if": {"properties": {"event_type": {"const": "HEARTBEAT"}}}, "then": {"properties": {"payload": {"required": ["dropped_count", "queue_depth"], "properties": {"dropped_count": {"type": "integer", "minimum": 0}, "queue_depth": {"type": "integer", "minimum": 0}}, "additionalProperties": false}}}},
+    {"if": {"properties": {"event_type": {"const": "TOOL_EXECUTION"}}}, "then": {"properties": {"payload": {"required": ["tool_name", "provider", "arguments", "output_sample", "status", "duration_ms", "is_transport_detail"], "properties": {"tool_name": {"type": "string", "minLength": 1}, "provider": {"type": "string", "minLength": 1}, "arguments": {"type": "object"}, "output_sample": {"type": "string"}, "status": {"enum": ["SUCCESS", "ERROR"]}, "duration_ms": {"type": "integer", "minimum": 0}, "is_transport_detail": {"type": "boolean"}}, "additionalProperties": false}}}},
+    {"if": {"properties": {"event_type": {"const": "LLM_CALL"}}}, "then": {"properties": {"payload": {"required": ["tool_name", "provider", "arguments", "output_sample", "status", "duration_ms", "is_transport_detail"], "properties": {"tool_name": {"type": "null"}, "provider": {"enum": ["openrouter", "openai", "local", "httpx"]}, "arguments": {"type": "object", "required": ["method", "host", "path"], "properties": {"method": {"type": "string"}, "host": {"type": "string"}, "path": {"type": "string"}}, "additionalProperties": false}, "output_sample": {"const": ""}, "status": {"enum": ["SUCCESS", "ERROR"]}, "duration_ms": {"type": "integer", "minimum": 0}, "is_transport_detail": {"type": "boolean"}}, "additionalProperties": false}}}}
   ]
 }

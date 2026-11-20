@@ -1,74 +1,62 @@
-# Agent Guardian — System Contract Specification (v1.0 Frozen)
+# Agent Guardian Contract Specification (v1.0 Frozen)
 
-This document is the authoritative and frozen contract for communication and data persistence across the Agent Guardian ecosystem. All components (Worker, Supervisor, Backend API, and Console UI) strictly adhere to this specification.
+This document is the authoritative, frozen v1.0 contract for Agent Guardian.
 
----
+## 1. General
 
-## 1. General Principles
+Agent Guardian distinguishes between two records:
 
-* **Separation of Concerns:** 
-  * **Worker Message:** Ephemeral IPC message emitted by the agent process hooks over a local TCP socket to the Supervisor.
-  * **Stored Event:** Persisted SQLite database row in the `events` table, created exclusively by the Supervisor's single processing thread.
-* **Timestamp Standard:** Strict ISO 8601 UTC with offset zero, ending with `Z` (or `+00:00`), e.g., `2026-11-18T10:30:00Z`.
-* **Contract Version:** `1.0` (Frozen).
+- A **Worker Message** is an ephemeral IPC message emitted by worker hooks and sent to the Supervisor.
+- A **Stored Event** is a normalized SQLite `events` row persisted by the Supervisor. Only `LLM_CALL` and `TOOL_EXECUTION` worker messages become stored events.
 
----
+All timestamps are ISO 8601 UTC strings ending in `Z` or `+00:00`, for example `2026-11-18T10:30:00Z`. The frozen `protocol_version` is exactly the string `"1.0"`.
 
-## 2. Worker Message Specification (Envelope & Payloads)
+## 2. Worker Message
 
-Each IPC message sent over TCP consists of a top-level JSON object with **10 required envelope fields**:
+Every worker message is a JSON object with these ten required envelope fields:
 
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `protocol_version` | `string` | Must be exactly `"1.0"`. |
-| `message_id` | `string` | UUID v4 uniquely identifying the message. |
-| `run_id` | `string` | Agent execution run identifier (typically from `GUARDIAN_RUN_ID`). |
-| `step_id` | `string` | Counter or label tracking the agent's logical execution step (e.g. `"step-1"` or `"1"`). |
-| `correlation_id` | `string` | Unique identifier linking request/response or related activities. |
-| `parent_correlation_id` | `string` or `null` | `null` for top-level events, or string correlation ID for nested transport calls. |
-| `seq` | `integer` | Strictly positive monotonic sequence number (`seq >= 1`). |
-| `event_type` | `string` | One of: `RUN_START`, `RUN_END`, `HEARTBEAT`, `LLM_CALL`, `TOOL_EXECUTION`. |
-| `timestamp` | `string` | ISO 8601 UTC timestamp ending in `Z` or `+00:00`. |
-| `payload` | `object` | Type-specific payload dictionary as specified below. |
+| Field | Type and requirement |
+| --- | --- |
+| `protocol_version` | String exactly `"1.0"`. |
+| `message_id` | UUID v4 string. |
+| `run_id` | Non-empty string, normally from `GUARDIAN_RUN_ID`. |
+| `step_id` | `"step-1"`, `"step-2"`, and so on for top-level calls; the parent `step_id` for nested transport; `"step-0"` for lifecycle events. |
+| `correlation_id` | Non-empty UUID v4 string on **all five** event types. |
+| `parent_correlation_id` | String or `null`. |
+| `seq` | Integer greater than or equal to `1`, monotonic per run. |
+| `event_type` | One of `RUN_START`, `RUN_END`, `HEARTBEAT`, `LLM_CALL`, or `TOOL_EXECUTION`. |
+| `timestamp` | ISO 8601 UTC string ending in `Z` or `+00:00`. |
+| `payload` | Object whose fields are defined by `event_type`. |
 
-### Payloads by `event_type`
+### Payloads
 
-#### 1. `RUN_START`
-Emitted when the supervised agent process starts.
-* **Payload:** `{}` (empty object).
+| Event type | Payload |
+| --- | --- |
+| `RUN_START` | `{}` |
+| `RUN_END` | `{}` or `{ "exit_status": <integer> }` |
+| `HEARTBEAT` | `{ "dropped_count": <integer>, "queue_depth": <integer> }` |
+| `TOOL_EXECUTION` | `{ "tool_name": <string>, "provider": <string>, "arguments": <object>, "output_sample": <string>, "status": "SUCCESS" | "ERROR", "duration_ms": <integer>, "is_transport_detail": <boolean> }` |
+| `LLM_CALL` | `{ "tool_name": null, "provider": "openrouter" | "openai" | "local" | "httpx", "arguments": { "method": <string>, "host": <string>, "path": <string> }, "output_sample": "", "status": "SUCCESS" | "ERROR", "duration_ms": <integer>, "is_transport_detail": <boolean> }` |
 
-#### 2. `RUN_END`
-Emitted when the supervised agent process finishes.
-* **Payload:**
-  * `exit_status` (`integer`, optional): Exit code of the agent process (e.g. `0` for success).
+Version 1.0 retains the five-value `event_type` enum. Therefore all `httpx` traffic, including nested `dummy_api` calls, is emitted as `event_type: "LLM_CALL"` with `is_transport_detail: true`. The UI renders nested rows as **HTTP TRANSPORT DETAIL**, never **LLM_CALL**.
 
-#### 3. `HEARTBEAT`
-Periodic health beacon emitted by the worker (default every 5s). Never stored in the `events` table; used to update the `runs` table.
-* **Payload:**
-  * `dropped_count` (`integer`, required): Count of dropped messages on the worker side.
-  * `queue_depth` (`integer`, required): Current backlog depth of the worker queue.
+## 3. Stored Event
 
-#### 4. `TOOL_EXECUTION`
-Emitted when an agent invokes a tool or function.
-* **Payload:**
-  * `tool_name` (`string`, required): Name of the invoked tool (e.g. `"search_database"`).
-  * `provider` (`string`, required): Provider or runtime framework (e.g. `"langchain"`, `"custom"`).
-  * `arguments` (`object`, required): Dictionary of input arguments passed to the tool.
-  * `output_sample` (`string`, required): Sample or truncated string representation of tool output.
-  * `status` (`string`, required): Either `"SUCCESS"` or `"ERROR"`.
-  * `duration_ms` (`integer`, required): Execution latency in milliseconds (`>= 0`).
-  * `is_transport_detail` (`boolean`, required): `true` if this is low-level HTTP/transport detail; `false` if high-level agent action.
+Only `LLM_CALL` and `TOOL_EXECUTION` messages are stored in SQLite table `events`. The stored event copies the worker envelope fields and adds normalized values as follows:
 
-#### 5. `LLM_CALL`
-Emitted when an LLM completion or chat endpoint is called.
-* **Payload:** Same fields as `TOOL_EXECUTION`, except:
-  * `tool_name` (`null`, required): Must be strictly `null` (None).
-
----
-
-## 3. Stored Event Specification (Table: `events`)
-
-Stored events represent processed execution entries written to the SQLite database.
+| Column | Requirement |
+| --- | --- |
+| `row_id` | `INTEGER PRIMARY KEY AUTOINCREMENT`; streaming cursor. |
+| `protocol_version`, `message_id`, `run_id`, `step_id`, `correlation_id`, `parent_correlation_id`, `seq`, `event_type`, `timestamp` | Copied envelope fields. |
+| `tool_name` | String for `TOOL_EXECUTION`; `null` for `LLM_CALL`. |
+| `provider` | String. |
+| `arguments_preview` | Redacted string of at most 200 characters: `METHOD host path` for `LLM_CALL`, compact JSON for `TOOL_EXECUTION`. |
+| `arguments_hash` | SHA-256 hexadecimal digest for `TOOL_EXECUTION`; `null` for `LLM_CALL`. |
+| `output_hash` | SHA-256 hexadecimal digest for `TOOL_EXECUTION`; `null` for `LLM_CALL`. |
+| `status` | `SUCCESS` or `ERROR`. |
+| `duration_ms` | Integer. |
+| `is_transport_detail` | Boolean in JSON; `0` or `1` in SQLite. |
+| `detection_flags` | Array such as `["EXACT_LOOP"]` or `[]`; stored as JSON text in SQLite. |
 
 ```sql
 CREATE TABLE IF NOT EXISTS events (
@@ -85,8 +73,8 @@ CREATE TABLE IF NOT EXISTS events (
     tool_name TEXT,
     provider TEXT NOT NULL,
     arguments_preview TEXT NOT NULL,
-    arguments_hash TEXT NOT NULL,
-    output_hash TEXT NOT NULL,
+    arguments_hash TEXT,
+    output_hash TEXT,
     status TEXT NOT NULL,
     duration_ms INTEGER NOT NULL,
     is_transport_detail INTEGER NOT NULL,
@@ -94,18 +82,9 @@ CREATE TABLE IF NOT EXISTS events (
 );
 ```
 
-* `row_id`: Strictly autoincrementing integer, acts as cursor for SSE streaming.
-* Copied envelope fields: `protocol_version`, `message_id`, `run_id`, `step_id`, `correlation_id`, `parent_correlation_id`, `seq`, `event_type`, `timestamp`.
-* `arguments_preview`: Truncated JSON string of arguments, capped at 200 characters.
-* `arguments_hash`: SHA-256 hex digest of normalized, canonical JSON arguments.
-* `output_hash`: SHA-256 hex digest of `output_sample`.
-* `detection_flags`: JSON array encoded as string, e.g. `["EXACT_LOOP"]` or `[]`.
+## 4. Runs Table and Health Rule
 
----
-
-## 4. Runs Table & Health Rules
-
-The `runs` table tracks lifecycle state and health beacons per agent run:
+The Supervisor maintains one lifecycle row per run:
 
 ```sql
 CREATE TABLE IF NOT EXISTS runs (
@@ -113,78 +92,47 @@ CREATE TABLE IF NOT EXISTS runs (
     started_at TEXT NOT NULL,
     ended_at TEXT,
     last_heartbeat_at TEXT,
-    dropped_count INTEGER DEFAULT 0
+    dropped_count INTEGER NOT NULL DEFAULT 0
 );
 ```
 
-### Health Determination Rule
-* A run is **active** if `ended_at IS NULL`.
-* **Health computation:**
-  * If `ended_at IS NOT NULL`: `healthy = null` (run is complete/ended).
-  * If active and `(current_utc_time - last_heartbeat_at) < 15 seconds`: `healthy = true` (healthy).
-  * If active and `(current_utc_time - last_heartbeat_at) >= 15 seconds`: `healthy = false` (unhealthy/stale, missing 3 consecutive 5-second heartbeats).
-* **Important:** `HEARTBEAT` messages are **never** stored in the `events` table. They update `runs.last_heartbeat_at` and `runs.dropped_count` only.
+A run is active when `ended_at IS NULL`. Its computed `healthy` value is `true` only when it is active and `now - last_heartbeat_at < 15 seconds`. An active run with a missing heartbeat or an elapsed time of 15 seconds or more is unhealthy (`false`). An ended run has `healthy: null`.
 
----
+`HEARTBEAT` messages never enter `events`; they update `runs.last_heartbeat_at` and `runs.dropped_count`.
 
-## 5. API Specification (Backend Service)
+## 5. Backend API Specification
 
-The Backend API service binds to `127.0.0.1:8765` and connects to SQLite in **read-only** mode (`mode=ro`).
-* **CORS:** Restricted strictly to `http://localhost:3000` (`UI_ORIGIN`). Never `*`.
+The backend is Node.js with Express, bound only to `127.0.0.1:8765` by default. `API_PORT` overrides the port. It opens SQLite read-only; the default database is `~/.agent-guardian/guardian.db` after expanding `~`.
 
-### Endpoints
+CORS is restricted to the comma-separated `UI_ORIGINS` allowlist, which defaults to `http://localhost:3000,http://127.0.0.1:3000`. The allowlist must never be `"*"`.
 
-#### 1. `GET /api/health`
-* Response: `{"ok": true, "db": true}`
+| Route | Behaviour |
+| --- | --- |
+| `GET /api/health` | Returns backend and read-only database health. |
+| `GET /api/runs` | Returns runs and their computed status and health. |
+| `GET /api/stream?run_id=<run_id>&backfill=200` | SSE stream for a run. Events use `id: <row_id>` and `data: <JSON>`. |
 
-#### 2. `GET /api/runs`
-* Returns a JSON list of runs sorted newest first (`started_at DESC`).
-* Response structure:
-  ```json
-  [
-    {
-      "run_id": "run-001",
-      "started_at": "2026-11-18T10:30:00Z",
-      "ended_at": null,
-      "last_heartbeat_at": "2026-11-18T10:30:10Z",
-      "dropped_count": 0,
-      "status": "active",
-      "healthy": true
-    }
-  ]
-  ```
+`/api/stream` resumes from `Last-Event-ID` or the `after` query parameter. A resume cursor skips backfill. If the database is reset and the stream cursor no longer exists, the backend emits exactly:
 
-#### 3. `GET /api/stream?run_id=<run_id>&backfill=200`
-* Delivers real-time Server-Sent Events (SSE).
-* On connection, sends the last `backfill` events for the run in ascending `row_id` order.
-* Every 1 second, queries new rows where `row_id > cursor`.
-* Format:
-  ```text
-  id: <row_id>
-  data: {"row_id": 1, ... "detection_flags": ["EXACT_LOOP"]}
+```text
+id: 0
+event: reset
+data: {}
 
-  ```
-* Supports resuming via `Last-Event-ID` HTTP header or `?after=<row_id>` query param.
-* Sends `: keepalive` comment every 15 seconds if idle.
+```
 
----
+## 6. Interface Agreements and Documented Refinements
 
-## 6. Interface & Operational Agreements
+IPC uses a 4-byte big-endian unsigned length prefix followed by UTF-8 JSON. A message is at most 1 MiB. TCP binds only to `127.0.0.1`.
 
-1. **IPC Framing:** 
-   * Local TCP socket bound to `127.0.0.1`.
-   * Messages are framed with a **4-byte big-endian unsigned length prefix** (`struct.pack('>I', len(payload))`), followed by UTF-8 encoded JSON.
-   * Maximum message size is strictly capped at **1 MiB (1,048,576 bytes)**.
-2. **Supervisor CLI:**
-   * Entry: `python -m agent_guardian.supervisor.main --port <PORT> --db <PATH> [--exit-on-run-end]`
-   * Prints `GUARDIAN_READY port=<port>` to standard output as soon as the TCP socket is bound and listening.
-   * On receiving `RUN_END` and draining the queue, supervisor waits 1 second and exits cleanly.
-3. **Database Write Isolation:**
-   * SQLite database is opened with WAL mode (`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;`).
-   * Exactly **one processing thread** in the Supervisor creates the SQLite write connection and writes rows. Connection handlers and Backend API never write.
-4. **Resilience (Fault Tolerance):**
-   * Malformed JSON or schema-violating messages are counted, logged, and dropped without crashing the Supervisor daemon.
-5. **Detection Rule (Exact Loop):**
-   * An exact loop is flagged (`detection_flags: ["EXACT_LOOP"]`) on the 3rd consecutive identical tool execution where tool name and argument hashes match across the rolling window.
-6. **Redaction:**
-   * Sensitive API keys and tokens in payloads must be masked with `[REDACTED]`.
+`IngestServer` enqueues raw `msg_bytes`. Exactly one processing thread runs `Processor.process_message(msg_bytes)` and holds the SQLite connection and detection windows internally, matching Demo Guide Phase 0. It is the sole live writer.
+
+The Supervisor entry point is:
+
+```text
+python -m agent_guardian.supervisor.main --port 0 --db PATH
+```
+
+Using port `0` is a refinement over a pre-picked port: it eliminates the TOCTOU port race. Once listening, standard output prints only `GUARDIAN_READY port=<port>`; all logs go to standard error. The Supervisor exits one second after `RUN_END`.
+
+The five Python APIs are `init_db(path)`, `normalize(raw)`, `detect(event, window)`, `insert_event(conn, event)`, and `update_run(conn, msg)`. `insert_event` explicitly accepts `conn`, refining the Demo Guide's one-argument sketch. An `EXACT_LOOP` flag is emitted for the third consecutive identical tool execution. Key- and regular-expression-based redaction replaces sensitive values with `[REDACTED]`.
