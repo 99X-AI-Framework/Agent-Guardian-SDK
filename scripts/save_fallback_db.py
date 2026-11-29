@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import argparse
 import os
-from pathlib import Path
 import sqlite3
 import sys
-
+from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = REPO_ROOT / "data" / "fallback_demo.db"
@@ -67,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     src = resolve_db_path(args.db)
     try:
         out = save_fallback_db(src, args.out)
-    except Exception as exc:
+    except (OSError, sqlite3.Error) as exc:
         print(f"ERROR: Failed to save fallback database: {exc}", file=sys.stderr, flush=True)
         return 1
 

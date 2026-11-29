@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
@@ -16,8 +15,10 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
-
+from contextlib import suppress
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = ROOT / "src"
@@ -26,11 +27,10 @@ if str(ROOT) not in sys.path:
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from agent_guardian.cli.ports import find_free_loopback_port  # noqa: E402
-from agent_guardian.supervisor.db.database import init_db  # noqa: E402
-from demo.dummy_api.server import create_server as create_dummy_server  # noqa: E402
-from demo.fake_llm_server.server import create_server as create_llm_server  # noqa: E402
-
+from agent_guardian.cli.ports import find_free_loopback_port
+from agent_guardian.supervisor.db.database import init_db
+from demo.dummy_api.server import create_server as create_dummy_server
+from demo.fake_llm_server.server import create_server as create_llm_server
 
 SENTINEL_API_KEY = "sk-smoke-secret-99999999999999999999"
 
@@ -53,15 +53,13 @@ def _agent_guardian_cmd() -> list[str]:
 def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
     if proc is None or proc.poll() is not None:
         return
-    try:
+    with suppress(OSError, subprocess.SubprocessError):
         proc.terminate()
         try:
             proc.wait(timeout=3.0)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=2.0)
-    except Exception:
-        pass
 
 
 def _wait_for_backend_health(base_url: str, timeout: float = 15.0) -> dict:
@@ -73,7 +71,7 @@ def _wait_for_backend_health(base_url: str, timeout: float = 15.0) -> dict:
                 data = json.loads(resp.read().decode("utf-8"))
                 if resp.status == 200 and data.get("ok") and data.get("db"):
                     return data
-        except Exception as exc:
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
             last_err = exc
         time.sleep(0.25)
     raise RuntimeError(f"Express backend failed /api/health within {timeout}s: {last_err}")
@@ -110,7 +108,7 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
 
     managed_tmp: tempfile.TemporaryDirectory[str] | None = None
     if tmp_dir is None:
-        managed_tmp = tempfile.TemporaryDirectory(prefix="guardian_smoke_")
+        managed_tmp = tempfile.TemporaryDirectory(prefix="guardian_smoke_", ignore_cleanup_errors=True)
         work_dir = Path(managed_tmp.name)
     else:
         work_dir = Path(tmp_dir)
@@ -182,6 +180,7 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
             env=demo_env,
             capture_output=True,
             text=True,
+            check=False,
             timeout=30,
         )
         record(
@@ -199,6 +198,7 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
             env=loop_env,
             capture_output=True,
             text=True,
+            check=False,
             timeout=30,
         )
         record(
@@ -208,7 +208,8 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
         )
 
         # 6. SQLite assertions
-        with sqlite3.connect(db_path) as check_conn:
+        check_conn = sqlite3.connect(db_path)
+        try:
             check_conn.row_factory = sqlite3.Row
             demo_run = check_conn.execute("SELECT * FROM runs WHERE run_id = ?", (demo_run_id,)).fetchone()
             demo_events = check_conn.execute(
@@ -219,6 +220,8 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
             ).fetchall()
             all_event_rows = check_conn.execute("SELECT * FROM events").fetchall()
             all_run_rows = check_conn.execute("SELECT * FROM runs").fetchall()
+        finally:
+            check_conn.close()
 
         demo_top_llm = [e for e in demo_events if e["event_type"] == "LLM_CALL" and e["is_transport_detail"] == 0]
         demo_tools = [e for e in demo_events if e["event_type"] == "TOOL_EXECUTION" and e["is_transport_detail"] == 0]

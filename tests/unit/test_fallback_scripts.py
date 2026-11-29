@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import sqlite3
+from pathlib import Path
 
 from fixtures.replay_to_sqlite import run_replay
 from scripts.load_fallback_db import load_fallback_db
 from scripts.save_fallback_db import save_fallback_db
 from scripts.start_all import prepare_database
-
 
 ROOT = Path(__file__).resolve().parents[2]
 EVENTS = ROOT / "fixtures" / "sample_events.jsonl"

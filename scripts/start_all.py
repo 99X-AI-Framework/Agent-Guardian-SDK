@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import os
-from pathlib import Path
 import shutil
 import signal
 import sqlite3
@@ -20,14 +19,15 @@ import sys
 import time
 import urllib.error
 import urllib.request
-
+from contextlib import suppress
+from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from agent_guardian.supervisor.db.database import init_db  # noqa: E402
+from agent_guardian.supervisor.db.database import init_db
 
 
 def resolve_db_path(raw: str | Path | None = None) -> Path:
@@ -88,11 +88,9 @@ def _terminate_process(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) ->
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=2.0)
-    except Exception:
-        try:
+    except (OSError, subprocess.SubprocessError):
+        with suppress(OSError):
             proc.kill()
-        except Exception:
-            pass
 
 
 def _poll_url(url: str, timeout: float = 60.0) -> tuple[bool, str]:
@@ -108,7 +106,7 @@ def _poll_url(url: str, timeout: float = 60.0) -> tuple[bool, str]:
             if 200 <= exc.code < 400:
                 return True, f"HTTP {exc.code}"
             last_error = f"HTTP {exc.code}"
-        except Exception as exc:
+        except (urllib.error.URLError, OSError) as exc:
             last_error = str(exc)
         time.sleep(0.4)
     return False, last_error

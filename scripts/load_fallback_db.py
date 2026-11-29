@@ -10,18 +10,17 @@ from __future__ import annotations
 
 import argparse
 import os
-from pathlib import Path
 import sqlite3
 import sys
-
+from contextlib import suppress
+from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from agent_guardian.supervisor.db.database import init_db  # noqa: E402
-
+from agent_guardian.supervisor.db.database import init_db
 
 DEFAULT_SRC = REPO_ROOT / "data" / "fallback_demo.db"
 
@@ -103,10 +102,8 @@ def load_fallback_db(target_db: Path, backup_db: Path) -> tuple[int, int]:
         return runs_count, events_count
     finally:
         if attached:
-            try:
+            with suppress(sqlite3.Error):
                 conn.execute("DETACH DATABASE fb")
-            except Exception:
-                pass
         conn.close()
 
 
@@ -134,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     target = resolve_db_path(args.db)
     try:
         runs_count, events_count = load_fallback_db(target, args.src)
-    except Exception as exc:
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
         print(f"ERROR: Failed to load fallback database: {exc}", file=sys.stderr, flush=True)
         return 1
 
