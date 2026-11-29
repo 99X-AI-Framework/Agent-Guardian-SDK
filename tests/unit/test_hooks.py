@@ -551,5 +551,18 @@ def test_cli_launcher_fail_open_reports_early_supervisor_exit_cause(tmp_path: Pa
     assert "exited early with exit code 2" in captured.err
 
 
+def test_worker_env_var_fallback_and_validation(monkeypatch):
+    monkeypatch.setenv("GUARDIAN_PORT", "19876")
+    monkeypatch.setenv("GUARDIAN_RUN_ID", "run-from-env")
+    worker = Worker()
+    assert worker.port == 19876
+    assert worker.run_id == "run-from-env"
+
+    monkeypatch.delenv("GUARDIAN_PORT", raising=False)
+    with pytest.raises(ValueError, match="GUARDIAN_PORT"):
+        Worker()
+
+
+
 
 

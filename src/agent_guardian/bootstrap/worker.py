@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 from datetime import datetime, timezone
+import os
 import threading
 from typing import Any
 import uuid
@@ -20,14 +21,21 @@ class Worker:
 
     def __init__(
         self,
-        port: int,
-        run_id: str,
+        port: int | None = None,
+        run_id: str | None = None,
         *,
         heartbeat_interval: float = 5.0,
         sender: Sender | None = None,
     ) -> None:
-        self.port = int(port)
-        self.run_id = str(run_id)
+        resolved_port = port if port is not None else os.environ.get("GUARDIAN_PORT")
+        if resolved_port is None or str(resolved_port).strip() == "":
+            raise ValueError("Worker requires 'port' argument or GUARDIAN_PORT environment variable")
+        resolved_run_id = run_id if run_id is not None else os.environ.get("GUARDIAN_RUN_ID")
+        if resolved_run_id is None or str(resolved_run_id).strip() == "":
+            raise ValueError("Worker requires 'run_id' argument or GUARDIAN_RUN_ID environment variable")
+
+        self.port = int(resolved_port)
+        self.run_id = str(resolved_run_id)
         self.heartbeat_interval = float(heartbeat_interval)
         self.sender = sender if sender is not None else Sender(port=self.port)
 
