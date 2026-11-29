@@ -16,9 +16,10 @@ def _bootstrap() -> None:
     global _ACTIVE_WORKER
 
     try:
-        # Always pop both env vars immediately so child subprocesses never hijack the run.
+        # Always pop env vars immediately so child subprocesses never hijack the run.
         port_raw = os.environ.pop("GUARDIAN_PORT", None)
         run_id = os.environ.pop("GUARDIAN_RUN_ID", None)
+        hb_interval_raw = os.environ.pop("GUARDIAN_HEARTBEAT_INTERVAL_SEC", None)
 
         if not port_raw or not run_id:
             return
@@ -33,7 +34,15 @@ def _bootstrap() -> None:
         from agent_guardian.bootstrap.worker import Worker
 
         port = int(port_raw)
-        worker = Worker(port=port, run_id=run_id)
+        heartbeat_interval = 5.0
+        if hb_interval_raw:
+            try:
+                parsed_interval = float(hb_interval_raw)
+                if parsed_interval > 0:
+                    heartbeat_interval = parsed_interval
+            except ValueError:
+                pass
+        worker = Worker(port=port, run_id=run_id, heartbeat_interval=heartbeat_interval)
         worker.start()
 
         install_httpx_hook(worker)

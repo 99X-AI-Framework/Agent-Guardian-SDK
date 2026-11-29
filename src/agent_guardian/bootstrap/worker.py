@@ -156,7 +156,7 @@ class Worker:
         return self
 
     @safe_telemetry
-    def shutdown(self, exit_status: int = 0) -> None:
+    def shutdown(self, exit_status: int | None = None) -> None:
         """Idempotently stop heartbeats, build RUN_END once, and flush sender within 2.0s."""
         with self._lifecycle_lock:
             if self._shutdown_done:
@@ -176,9 +176,10 @@ class Worker:
             except Exception:
                 pass
 
+        run_end_payload: dict[str, Any] = {} if exit_status is None else {"exit_status": int(exit_status)}
         run_end_msg = self.build_envelope(
             "RUN_END",
-            {"exit_status": int(exit_status)},
+            run_end_payload,
             step_id="step-0",
         )
         self.sender.flush(timeout=2.0, final_message=run_end_msg)

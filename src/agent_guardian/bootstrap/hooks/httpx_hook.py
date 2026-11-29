@@ -26,7 +26,7 @@ _FALLBACK_STEP = 0
 
 
 def infer_provider(host: str | None) -> str:
-    """Infer contract-compliant LLM_CALL provider enum from request host."""
+    """Infer contract-compliant LLM_CALL provider enum from request host (with optional port)."""
     normalized = (host or "").strip().lower()
     if "openrouter.ai" in normalized or "openrouter" in normalized:
         return "openrouter"
@@ -34,7 +34,7 @@ def infer_provider(host: str | None) -> str:
         return "openai"
     if (
         normalized in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
-        or normalized.startswith("127.")
+        or normalized.startswith(("127.", "localhost:", "[::1]:", "0.0.0.0:"))
     ):
         return "local"
     return "httpx"
@@ -61,7 +61,12 @@ def _extract_request_details(request: Any) -> tuple[str, str, str]:
         method = "GET"
     try:
         url = getattr(request, "url", None)
-        host = str(getattr(url, "host", "") or "")
+        raw_host = str(getattr(url, "host", "") or "")
+        port = getattr(url, "port", None)
+        if raw_host and port is not None:
+            host = f"[{raw_host}]:{port}" if ":" in raw_host else f"{raw_host}:{port}"
+        else:
+            host = raw_host
         path = str(getattr(url, "path", "/") or "/")
     except Exception:
         host = ""

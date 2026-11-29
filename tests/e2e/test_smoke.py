@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -165,6 +166,7 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
             base_env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing_py}" if existing_py else src_str
         base_env["GUARDIAN_DB_PATH"] = str(db_path)
         base_env["DEMO_STEP_DELAY_SEC"] = "0"
+        base_env["GUARDIAN_HEARTBEAT_INTERVAL_SEC"] = "0.05"
         base_env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{llm_port}/v1"
         base_env["DUMMY_API_URL"] = f"http://127.0.0.1:{dummy_port}"
         base_env["OPENAI_API_KEY"] = SENTINEL_API_KEY
@@ -227,14 +229,23 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
         demo_tools = [e for e in demo_events if e["event_type"] == "TOOL_EXECUTION" and e["is_transport_detail"] == 0]
         demo_flags = [flag for e in demo_events for flag in json.loads(e["detection_flags"])]
 
+        heartbeat_recorded = False
+        hb_detail = "run missing"
+        if demo_run is not None and demo_run["started_at"] and demo_run["last_heartbeat_at"]:
+            started_dt = datetime.fromisoformat(demo_run["started_at"])
+            last_hb_dt = datetime.fromisoformat(demo_run["last_heartbeat_at"])
+            heartbeat_recorded = last_hb_dt > started_dt
+            hb_detail = f"started={demo_run['started_at']}, last_hb={demo_run['last_heartbeat_at']}"
+
+        expected_llm_preview = f"POST 127.0.0.1:{llm_port} /v1/chat/completions"
         record(
-            "demo_agent has top-level LLM_CALL, TOOL_EXECUTION, heartbeat, and 0 EXACT_LOOP flags",
+            "demo_agent has top-level LLM_CALL (with host:port), TOOL_EXECUTION, real heartbeat, and 0 EXACT_LOOP flags",
             len(demo_top_llm) >= 1
+            and demo_top_llm[0]["arguments_preview"] == expected_llm_preview
             and len(demo_tools) >= 1
-            and demo_run is not None
-            and demo_run["last_heartbeat_at"] is not None
+            and heartbeat_recorded
             and len(demo_flags) == 0,
-            f"llm={len(demo_top_llm)}, tools={len(demo_tools)}, hb={demo_run['last_heartbeat_at'] if demo_run else None}, flags={demo_flags}",
+            f"llm={len(demo_top_llm)}, preview={demo_top_llm[0]['arguments_preview'] if demo_top_llm else None}, tools={len(demo_tools)}, {hb_detail}, flags={demo_flags}",
         )
 
         search_tool = next((e for e in demo_tools if e["tool_name"] == "search_database"), None)
@@ -278,21 +289,48 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
                 f"run_ids={sorted(run_ids)}",
             )
 
-            stream_events, stream_raw = _read_sse_events(
+            demo_stream_events, demo_stream_raw = _read_sse_events(
+                f"{backend_base_url}/api/stream?run_id={demo_run_id}&backfill=200",
+                expected_min=3,
+            )
+            demo_sse_search = next(
+                (e for e in demo_stream_events if e.get("tool_name") == "search_database"),
+                None,
+            )
+            record(
+                "GET /api/stream (demo_agent) shows [REDACTED] and never leaks sentinel key",
+                len(demo_stream_events) >= 3
+                and demo_sse_search is not None
+                and "[REDACTED]" in str(demo_sse_search.get("arguments_preview", ""))
+                and SENTINEL_API_KEY not in demo_stream_raw,
+                f"demo_sse_count={len(demo_stream_events)}, preview={demo_sse_search.get('arguments_preview') if demo_sse_search else None}",
+            )
+
+            loop_stream_events, loop_stream_raw = _read_sse_events(
                 f"{backend_base_url}/api/stream?run_id={loop_run_id}&backfill=200",
                 expected_min=6,
             )
-            sse_transports = [e for e in stream_events if e.get("is_transport_detail") is True]
+            sse_transports = [e for e in loop_stream_events if e.get("is_transport_detail") is True]
             sse_loop_tools = [
-                e for e in stream_events if e.get("event_type") == "TOOL_EXECUTION" and e.get("is_transport_detail") is False
+                e for e in loop_stream_events if e.get("event_type") == "TOOL_EXECUTION" and e.get("is_transport_detail") is False
             ]
             record(
-                "GET /api/stream returns JSON boolean is_transport_detail===true and EXACT_LOOP without sentinel key",
+                "GET /api/stream (loop_agent) returns JSON boolean is_transport_detail===true and EXACT_LOOP without sentinel key",
                 len(sse_transports) == 3
                 and len(sse_loop_tools) == 3
                 and [e.get("detection_flags") for e in sse_loop_tools] == [[], [], ["EXACT_LOOP"]]
-                and SENTINEL_API_KEY not in stream_raw,
+                and SENTINEL_API_KEY not in loop_stream_raw,
                 f"sse_transports={len(sse_transports)}, sse_tools={len(sse_loop_tools)}",
+            )
+
+            all_stream_events, all_stream_raw = _read_sse_events(
+                f"{backend_base_url}/api/stream?backfill=200",
+                expected_min=9,
+            )
+            record(
+                "GET /api/stream (unfiltered) streams all events and never leaks sentinel key",
+                len(all_stream_events) >= 9 and SENTINEL_API_KEY not in all_stream_raw,
+                f"all_sse_count={len(all_stream_events)}",
             )
     finally:
         _terminate_proc(backend_proc)

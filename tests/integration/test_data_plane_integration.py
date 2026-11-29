@@ -36,6 +36,8 @@ def local_demo_servers():
 
     try:
         yield {
+            "llm_port": llm_port,
+            "dummy_port": dummy_port,
             "llm_base_url": f"http://127.0.0.1:{llm_port}/v1",
             "dummy_base_url": f"http://127.0.0.1:{dummy_port}",
         }
@@ -92,7 +94,7 @@ def test_cli_launches_demo_agent_end_to_end(tmp_path: Path, local_demo_servers, 
     # Step 1: top-level LLM call
     assert top_llm["step_id"] == "step-1"
     assert top_llm["parent_correlation_id"] is None
-    assert top_llm["arguments_preview"] == "POST 127.0.0.1 /v1/chat/completions"
+    assert top_llm["arguments_preview"] == f"POST 127.0.0.1:{local_demo_servers['llm_port']} /v1/chat/completions"
     assert top_llm["status"] == "SUCCESS"
 
     # Step 2: tool execution + nested HTTP transport detail share step-2 and correlation link
@@ -106,7 +108,7 @@ def test_cli_launches_demo_agent_end_to_end(tmp_path: Path, local_demo_servers, 
 
     assert nested_http["step_id"] == "step-2"
     assert nested_http["parent_correlation_id"] == tool_exec["correlation_id"]
-    assert nested_http["arguments_preview"] == "GET 127.0.0.1 /search"
+    assert nested_http["arguments_preview"] == f"GET 127.0.0.1:{local_demo_servers['dummy_port']} /search"
     assert nested_http["status"] == "SUCCESS"
 
 
@@ -204,4 +206,4 @@ def test_cli_records_http_error_and_run_end_on_agent_crash(tmp_path: Path, local
     assert len(events) == 1
     assert events[0]["event_type"] == "LLM_CALL"
     assert events[0]["status"] == "ERROR"
-    assert events[0]["arguments_preview"] == "GET 127.0.0.1 /nonexistent-endpoint"
+    assert events[0]["arguments_preview"] == f"GET 127.0.0.1:{local_demo_servers['dummy_port']} /nonexistent-endpoint"

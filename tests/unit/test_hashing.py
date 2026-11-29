@@ -49,6 +49,13 @@ def test_make_arguments_preview_llm_call():
     preview = make_arguments_preview(args, "LLM_CALL")
     assert preview == "POST api.openai.com /v1/chat/completions"
 
+    local_args = {
+        "method": "POST",
+        "host": "127.0.0.1:9100",
+        "path": "/v1/chat/completions",
+    }
+    assert make_arguments_preview(local_args, "LLM_CALL") == "POST 127.0.0.1:9100 /v1/chat/completions"
+
 
 def test_make_arguments_preview_llm_call_fallback_if_not_standard():
     args = {"other": "value"}

@@ -77,7 +77,9 @@ def test_infer_provider_mappings():
     assert infer_provider("api.openrouter.ai") == "openrouter"
     assert infer_provider("api.openai.com") == "openai"
     assert infer_provider("127.0.0.1") == "local"
+    assert infer_provider("127.0.0.1:9100") == "local"
     assert infer_provider("localhost") == "local"
+    assert infer_provider("localhost:9200") == "local"
     assert infer_provider("example.com") == "httpx"
 
 
@@ -161,7 +163,7 @@ def test_httpx_exception_emits_error_and_reraises_unchanged():
     assert msg["payload"]["status"] == "ERROR"
     assert msg["payload"]["arguments"] == {
         "method": "GET",
-        "host": "127.0.0.1",
+        "host": "127.0.0.1:9200",
         "path": "/search",
     }
 
@@ -463,6 +465,7 @@ def test_sitecustomize_zero_code_injection_and_env_pop():
             time.sleep(0.01)
 
         assert [m["event_type"] for m in messages] == ["RUN_START", "RUN_END"]
+        assert messages[-1]["payload"] == {}
         for msg in messages:
             assert validate_worker_message(msg) == []
             assert msg["run_id"] == "run-sitecustomize-001"
@@ -520,7 +523,32 @@ def test_cli_launcher_fail_open_when_supervisor_unready(tmp_path: Path, capsys):
     )
     assert rc == 0
     captured = capsys.readouterr()
-    assert "Coverage: UNAVAILABLE" in captured.err
+    assert "[Agent Guardian] Coverage: UNAVAILABLE" in captured.err
+    assert "timed out" in captured.err
+    assert "Launching agent unsupervised (fail-open)." in captured.err
+
+
+def test_cli_launcher_fail_open_reports_early_supervisor_exit_cause(tmp_path: Path, capsys):
+    db_file = tmp_path / "fail_open_early.db"
+
+    def crashing_spawner(_db: Path) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [sys.executable, "-c", "raise SystemExit(2)"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    rc = launch_agent(
+        ["python", "-c", "print('agent-still-ran')"],
+        db_path=db_file,
+        connect_timeout=2.0,
+        supervisor_spawner=crashing_spawner,
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "[Agent Guardian] Coverage: UNAVAILABLE" in captured.err
+    assert "exited early with exit code 2" in captured.err
 
 
 

@@ -52,8 +52,13 @@ def _spawn_supervisor_default(db_path: Path) -> subprocess.Popen[str]:
     )
 
 
-def _wait_for_supervisor_port(proc: subprocess.Popen[str], timeout: float) -> int | None:
-    """Wait up to timeout seconds for Supervisor stdout to emit 'GUARDIAN_READY port=<port>'."""
+def _wait_for_supervisor_port(
+    proc: subprocess.Popen[str], timeout: float
+) -> tuple[int | None, str | None]:
+    """Wait up to timeout seconds for Supervisor stdout to emit 'GUARDIAN_READY port=<port>'.
+
+    Returns (port, None) on success, or (None, cause) explaining timeout vs. early exit.
+    """
     port_holder: list[int] = []
     done_event = threading.Event()
 
@@ -73,8 +78,20 @@ def _wait_for_supervisor_port(proc: subprocess.Popen[str], timeout: float) -> in
 
     reader_thread = threading.Thread(target=_reader, name="guardian-ready-reader", daemon=True)
     reader_thread.start()
-    done_event.wait(timeout=max(0.05, float(timeout)))
-    return port_holder[0] if port_holder else None
+    finished = done_event.wait(timeout=max(0.05, float(timeout)))
+    if port_holder:
+        return port_holder[0], None
+    if not finished:
+        return None, "timed out waiting for GUARDIAN_READY"
+    exit_code = proc.poll()
+    if exit_code is None:
+        try:
+            exit_code = proc.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            exit_code = None
+    if exit_code is not None:
+        return None, f"Supervisor exited early with exit code {exit_code}"
+    return None, "Supervisor closed stdout before emitting GUARDIAN_READY"
 
 
 def _cleanup_supervisor(proc: subprocess.Popen[str] | None, graceful_timeout: float = 5.0) -> None:
@@ -156,27 +173,25 @@ def launch_agent(
     spawner = supervisor_spawner or _spawn_supervisor_default
     supervisor_proc: subprocess.Popen[str] | None = None
     port: int | None = None
+    failure_cause: str | None = None
 
     try:
         try:
             supervisor_proc = spawner(resolved_db)
-            port = _wait_for_supervisor_port(supervisor_proc, timeout=connect_timeout)
+            port, failure_cause = _wait_for_supervisor_port(supervisor_proc, timeout=connect_timeout)
             if supervisor_proc.stdout is not None:
                 try:
                     supervisor_proc.stdout.close()
                 except Exception:
                     pass
         except Exception as exc:
-            print(
-                f"[Agent Guardian Warning] Failed to start Supervisor ({exc}); Coverage: UNAVAILABLE",
-                file=sys.stderr,
-                flush=True,
-            )
+            failure_cause = f"failed to spawn Supervisor ({type(exc).__name__}: {exc})"
             port = None
 
         if port is None:
+            cause_text = failure_cause or "unknown readiness failure"
             print(
-                "[Agent Guardian Warning] Supervisor failed readiness handshake; Coverage: UNAVAILABLE",
+                f"[Agent Guardian] Coverage: UNAVAILABLE (Supervisor failed to confirm ready within {connect_timeout:.1f}s: {cause_text}). Launching agent unsupervised (fail-open).",
                 file=sys.stderr,
                 flush=True,
             )
