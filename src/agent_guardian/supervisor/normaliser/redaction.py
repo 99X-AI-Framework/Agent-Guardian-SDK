@@ -23,7 +23,7 @@ SAFE_TOKEN_METRIC_KEYS = (
 )
 
 SK_PATTERN = re.compile(r"sk-[a-zA-Z0-9_-]{20,}")
-BEARER_PATTERN = re.compile(r"Bearer\s+[a-zA-Z0-9._+/-]+", re.IGNORECASE)
+BEARER_PATTERN = re.compile(r"Bearer\s+[a-zA-Z0-9._+/=-]+", re.IGNORECASE)
 
 
 def _is_sensitive_key(key: Any) -> bool:

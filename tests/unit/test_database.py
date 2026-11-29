@@ -218,6 +218,8 @@ def test_update_run_lifecycle_and_idempotence(tmp_path: Path):
 
 
 def test_processor_integration_with_real_implementations(tmp_path: Path):
+    import uuid
+
     from agent_guardian.supervisor.detection.detector import detect
     from agent_guardian.supervisor.normaliser.normalise import normalize
     from agent_guardian.supervisor.processor import Processor
@@ -231,10 +233,10 @@ def test_processor_integration_with_real_implementations(tmp_path: Path):
         # Send RUN_START
         msg_start = {
             "protocol_version": "1.0",
-            "message_id": "m1",
+            "message_id": str(uuid.uuid4()),
             "run_id": "run-p1",
             "step_id": "step-0",
-            "correlation_id": "c1",
+            "correlation_id": str(uuid.uuid4()),
             "parent_correlation_id": None,
             "seq": 1,
             "event_type": "RUN_START",
@@ -247,10 +249,10 @@ def test_processor_integration_with_real_implementations(tmp_path: Path):
         for seq in range(2, 5):
             msg_tool = {
                 "protocol_version": "1.0",
-                "message_id": f"m{seq}",
+                "message_id": str(uuid.uuid4()),
                 "run_id": "run-p1",
                 "step_id": f"step-{seq}",
-                "correlation_id": f"c{seq}",
+                "correlation_id": str(uuid.uuid4()),
                 "parent_correlation_id": None,
                 "seq": seq,
                 "event_type": "TOOL_EXECUTION",
@@ -270,10 +272,10 @@ def test_processor_integration_with_real_implementations(tmp_path: Path):
         # Send RUN_END
         msg_end = {
             "protocol_version": "1.0",
-            "message_id": "m5",
+            "message_id": str(uuid.uuid4()),
             "run_id": "run-p1",
             "step_id": "step-0",
-            "correlation_id": "c5",
+            "correlation_id": str(uuid.uuid4()),
             "parent_correlation_id": None,
             "seq": 5,
             "event_type": "RUN_END",

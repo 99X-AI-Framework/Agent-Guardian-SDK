@@ -27,7 +27,7 @@ _ACTIVE_WORKER: Any = None
 _FALLBACK_LOCK = threading.Lock()
 _FALLBACK_SEQ = 0
 _FALLBACK_STEP = 0
-_MAX_OUTPUT_SAMPLE_LEN = 200
+_MAX_OUTPUT_SAMPLE_LEN = 500
 
 
 def _fallback_next_seq() -> int:

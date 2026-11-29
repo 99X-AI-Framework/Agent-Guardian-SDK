@@ -77,7 +77,7 @@ def _wait_for_supervisor_port(proc: subprocess.Popen[str], timeout: float) -> in
     return port_holder[0] if port_holder else None
 
 
-def _cleanup_supervisor(proc: subprocess.Popen[str] | None, graceful_timeout: float = 2.5) -> None:
+def _cleanup_supervisor(proc: subprocess.Popen[str] | None, graceful_timeout: float = 5.0) -> None:
     """Cleanly wait for or terminate the Supervisor subprocess."""
     if proc is None:
         return
@@ -117,6 +117,7 @@ def build_agent_env(
     port: int | None,
     run_id: str | None,
     base_env: dict[str, str] | None = None,
+    db_path: str | Path | None = None,
 ) -> dict[str, str]:
     """Prepare the child agent environment with PYTHONPATH injection and GUARDIAN_* variables."""
     env = dict(base_env if base_env is not None else os.environ)
@@ -134,6 +135,8 @@ def build_agent_env(
     env["PYTHONPATH"] = os.pathsep.join(parts)
     env["GUARDIAN_PORT"] = str(port)
     env["GUARDIAN_RUN_ID"] = str(run_id)
+    if db_path is not None:
+        env["GUARDIAN_DB_PATH"] = str(db_path)
     return env
 
 
@@ -148,7 +151,7 @@ def launch_agent(
     """Spawn Supervisor, perform readiness handshake (failing open on timeout), and execute the agent."""
     resolved_cmd = _resolve_agent_command(command)
     resolved_db = resolve_db_path(db_path)
-    resolved_run_id = run_id or os.environ.get("GUARDIAN_RUN_ID") or f"run-{uuid.uuid4().hex[:12]}"
+    resolved_run_id = run_id or os.environ.get("GUARDIAN_RUN_ID") or f"run-{uuid.uuid4().hex[:8]}"
 
     spawner = supervisor_spawner or _spawn_supervisor_default
     supervisor_proc: subprocess.Popen[str] | None = None
@@ -158,6 +161,11 @@ def launch_agent(
         try:
             supervisor_proc = spawner(resolved_db)
             port = _wait_for_supervisor_port(supervisor_proc, timeout=connect_timeout)
+            if supervisor_proc.stdout is not None:
+                try:
+                    supervisor_proc.stdout.close()
+                except Exception:
+                    pass
         except Exception as exc:
             print(
                 f"[Agent Guardian Warning] Failed to start Supervisor ({exc}); Coverage: UNAVAILABLE",
@@ -176,7 +184,7 @@ def launch_agent(
             supervisor_proc = None
             agent_env = build_agent_env(port=None, run_id=None)
         else:
-            agent_env = build_agent_env(port=port, run_id=resolved_run_id)
+            agent_env = build_agent_env(port=port, run_id=resolved_run_id, db_path=resolved_db)
 
         completed = subprocess.run(resolved_cmd, env=agent_env)
         return int(completed.returncode)

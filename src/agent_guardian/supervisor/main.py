@@ -14,7 +14,7 @@ import time
 
 from .processor import Processor
 from .db.database import init_db, insert_event, update_run
-from .detection.exact_loop import detect
+from .detection.detector import detect
 from .normaliser.normalise import normalize
 from .tcp_server import IngestServer
 

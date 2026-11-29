@@ -167,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reset", action="store_true")
     restamp_group = parser.add_mutually_exclusive_group()
     restamp_group.add_argument("--restamp", dest="restamp", action="store_true", default=True)
-    restamp_group.add_argument("--norestamp", dest="restamp", action="store_false")
+    restamp_group.add_argument("--no-restamp", "--norestamp", dest="restamp", action="store_false")
     parser.add_argument("--keep-active", metavar="RUN_ID")
     args = parser.parse_args(argv)
     run_replay(args.events, args.db, args.delay, args.reset, args.restamp, args.keep_active)

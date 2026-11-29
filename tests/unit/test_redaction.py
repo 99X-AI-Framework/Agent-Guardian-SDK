@@ -110,6 +110,10 @@ def test_redact_strings_and_patterns():
     s3 = "Header: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.xyz_123-abc"
     assert redact(s3) == "Header: Bearer [REDACTED]"
 
+    # Bearer with base64 '=' padding
+    s4 = "Header: Bearer dG9rZW4tcGFkZGVk=="
+    assert redact(s4) == "Header: Bearer [REDACTED]"
+
 
 def test_redact_lists_and_tuples():
     items = (
