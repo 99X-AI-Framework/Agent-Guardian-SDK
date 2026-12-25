@@ -136,6 +136,7 @@ def _bootstrap() -> None:
         hb_interval_raw = os.environ.pop("GUARDIAN_HEARTBEAT_INTERVAL_SEC", None)
         connect_timeout_raw = os.environ.pop("GUARDIAN_CONNECT_TIMEOUT_SEC", None)
         max_output_chars_raw = os.environ.pop("GUARDIAN_MAX_OUTPUT_CHARS", None)
+        protocol_version_raw = os.environ.pop("GUARDIAN_PROTOCOL_VERSION", None)
 
         if not port_raw or not run_id:
             return
@@ -149,6 +150,7 @@ def _bootstrap() -> None:
         from agent_guardian.bootstrap.hooks.langchain_callbacks import (
             DEFAULT_MAX_OUTPUT_CHARS,
             install_langchain_hook,
+            install_langgraph_hook,
             parse_max_output_chars,
         )
         from agent_guardian.bootstrap.sender import (
@@ -182,12 +184,15 @@ def _bootstrap() -> None:
             run_id=run_id,
             heartbeat_interval=heartbeat_interval,
             connect_timeout=connect_timeout,
+            protocol_version=protocol_version_raw,
         )
         worker.start()
         _install_exit_status_hooks(worker)
 
-        install_httpx_hook(worker)
-        install_langchain_hook(worker, max_output_chars=max_output_chars)
+        httpx_status = install_httpx_hook(worker)
+        lc_status = install_langchain_hook(worker, max_output_chars=max_output_chars)
+        lg_status = install_langgraph_hook(worker, langchain_status=lc_status)
+        worker.report_bootstrap_status([httpx_status, lc_status, lg_status])
         _ACTIVE_WORKER = worker
     except Exception as exc:
         _log_bootstrap_warning("Bootstrap initialization failed", exc)

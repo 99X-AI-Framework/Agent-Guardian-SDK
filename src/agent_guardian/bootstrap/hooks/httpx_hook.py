@@ -10,6 +10,14 @@ from typing import Any
 import uuid
 
 from agent_guardian.bootstrap.context import current_correlation_id, current_step_id
+from agent_guardian.bootstrap.hook_report import (
+    HOOK_STATE_ACTIVE,
+    HOOK_STATE_FAILED,
+    HOOK_STATE_SKIPPED,
+    HookStatus,
+    detect_package_version,
+    is_missing_module_error,
+)
 from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
 
 
@@ -245,36 +253,107 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
     return (mod, orig_sync_send, orig_async_send)
 
 
-def install_httpx_hook(worker: Any = None) -> bool:
-    """Idempotently patch httpx (and httpx2 if installed) Client.send and AsyncClient.send."""
+def install_httpx_hook(worker: Any = None) -> HookStatus:
+    """Idempotently patch httpx (and httpx2 if installed) Client.send and AsyncClient.send (REQ-1.3)."""
     global _IS_PATCHED, _ACTIVE_WORKER
 
     try:
         import httpx
+    except ModuleNotFoundError as exc:
+        if is_missing_module_error(exc, "httpx"):
+            log_telemetry_warning("httpx is not available; skipping HTTPX hook", exc)
+            return HookStatus(
+                hook_name="httpx",
+                library="httpx",
+                detected_version=None,
+                state=HOOK_STATE_SKIPPED,
+                reason="httpx not installed",
+            )
+        log_telemetry_warning("httpx import failed; marking HTTPX hook FAILED", exc)
+        return HookStatus(
+            hook_name="httpx",
+            library="httpx",
+            detected_version=detect_package_version("httpx"),
+            state=HOOK_STATE_FAILED,
+            reason=f"{type(exc).__name__}: {exc}",
+        )
     except Exception as exc:
-        log_telemetry_warning("httpx is not available; skipping HTTPX hook", exc)
-        return False
+        log_telemetry_warning("httpx import failed; marking HTTPX hook FAILED", exc)
+        return HookStatus(
+            hook_name="httpx",
+            library="httpx",
+            detected_version=detect_package_version("httpx"),
+            state=HOOK_STATE_FAILED,
+            reason=f"{type(exc).__name__}: {exc}",
+        )
 
-    with _PATCH_LOCK:
-        _ACTIVE_WORKER = worker
-        if _IS_PATCHED and getattr(httpx.Client.send, "_agent_guardian_patched", False):
-            return True
+    detected_ver = detect_package_version("httpx", httpx)
 
-        modules: list[Any] = [httpx]
-        try:
-            import httpx2  # type: ignore[import-not-found]
+    try:
+        with _PATCH_LOCK:
+            _ACTIVE_WORKER = worker
+            client_cls = getattr(httpx, "Client", None)
+            async_client_cls = getattr(httpx, "AsyncClient", None)
+            if (
+                client_cls is None
+                or async_client_cls is None
+                or not hasattr(client_cls, "send")
+                or not hasattr(async_client_cls, "send")
+            ):
+                reason = "httpx.Client.send or AsyncClient.send attribute missing"
+                log_telemetry_warning(f"HTTPX hook installation failed: {reason}")
+                return HookStatus(
+                    hook_name="httpx",
+                    library="httpx",
+                    detected_version=detected_ver,
+                    state=HOOK_STATE_FAILED,
+                    reason=reason,
+                )
 
-            modules.append(httpx2)
-        except Exception:
-            pass
+            if _IS_PATCHED and getattr(client_cls.send, "_agent_guardian_patched", False):
+                return HookStatus(
+                    hook_name="httpx",
+                    library="httpx",
+                    detected_version=detected_ver,
+                    state=HOOK_STATE_ACTIVE,
+                    reason=None,
+                )
 
-        for mod in modules:
-            record = _patch_httpx_module(mod)
-            if record is not None:
-                _ORIGINAL_SENDS.append(record)
+            modules: list[Any] = [httpx]
+            try:
+                import httpx2  # type: ignore[import-not-found]
 
-        _IS_PATCHED = True
-        return True
+                modules.append(httpx2)
+            except Exception:
+                pass
+
+            for mod in modules:
+                record = _patch_httpx_module(mod)
+                if record is not None:
+                    _ORIGINAL_SENDS.append(record)
+
+            _IS_PATCHED = True
+            return HookStatus(
+                hook_name="httpx",
+                library="httpx",
+                detected_version=detected_ver,
+                state=HOOK_STATE_ACTIVE,
+                reason=None,
+            )
+    except Exception as exc:
+        log_telemetry_warning("HTTPX hook installation failed", exc)
+        return HookStatus(
+            hook_name="httpx",
+            library="httpx",
+            detected_version=detected_ver,
+            state=HOOK_STATE_FAILED,
+            reason=f"{type(exc).__name__}: {exc}",
+        )
+
+
+def install_httpx_hook_bool(worker: Any = None) -> bool:
+    """Backward-compatible boolean wrapper around install_httpx_hook."""
+    return bool(install_httpx_hook(worker))
 
 
 def uninstall_httpx_hook() -> None:

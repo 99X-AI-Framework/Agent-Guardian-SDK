@@ -21,10 +21,14 @@ def init_db(path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=5000;")
     schema_sql = SCHEMA_FILE.read_text(encoding="utf-8")
     conn.executescript(schema_sql)
-    # INTEGRATION(M1->M2): ensure runs.exit_status exists on pre-existing SQLite databases (REQ-1.8, REQ-4.3, REQ-4.4).
+    # INTEGRATION(M1->M2): ensure runs.exit_status, runs.supervision_level, and runs.coverage exist on pre-existing DBs (REQ-1.3, REQ-1.4, REQ-1.8, REQ-4.4).
     run_cols = {row[1] for row in conn.execute("PRAGMA table_info(runs);").fetchall()}
     if "exit_status" not in run_cols:
         conn.execute("ALTER TABLE runs ADD COLUMN exit_status INTEGER;")
+    if "supervision_level" not in run_cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN supervision_level INTEGER;")
+    if "coverage" not in run_cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN coverage TEXT;")
     conn.commit()
     return conn
 
@@ -99,6 +103,44 @@ def update_run(conn: sqlite3.Connection, msg: dict[str, Any]) -> None:
             """,
             (run_id, timestamp, timestamp, dropped_count),
         )
+    elif event_type == "BOOTSTRAP_STATUS":
+        # INTEGRATION(M1->M2/M4): persist worker hook report and declared supervision level/coverage via single Supervisor writer (REQ-1.3, REQ-1.4, REQ-4.3).
+        raw_level = payload.get("supervision_level")
+        level = raw_level if isinstance(raw_level, int) and not isinstance(raw_level, bool) else None
+        raw_cov = payload.get("coverage")
+        coverage = str(raw_cov) if isinstance(raw_cov, str) and raw_cov else None
+        conn.execute(
+            """
+            INSERT INTO runs (run_id, started_at, last_heartbeat_at, dropped_count, supervision_level, coverage)
+            VALUES (?, ?, ?, 0, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                supervision_level = COALESCE(excluded.supervision_level, runs.supervision_level),
+                coverage = COALESCE(excluded.coverage, runs.coverage)
+            """,
+            (run_id, timestamp, timestamp, level, coverage),
+        )
+        for item in payload.get("hooks") or []:
+            if not isinstance(item, dict):
+                continue
+            conn.execute(
+                """
+                INSERT INTO run_hooks (run_id, hook_name, library, version, state, reason)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, hook_name) DO UPDATE SET
+                    library = excluded.library,
+                    version = excluded.version,
+                    state = excluded.state,
+                    reason = excluded.reason
+                """,
+                (
+                    run_id,
+                    item.get("hook_name"),
+                    item.get("library"),
+                    item.get("detected_version"),
+                    item.get("state"),
+                    item.get("reason"),
+                ),
+            )
     elif event_type == "RUN_END":
         # INTEGRATION(M1->M2): persist integer RUN_END exit_status via single Supervisor DB writer (REQ-1.8, REQ-4.3).
         raw_exit = payload.get("exit_status")

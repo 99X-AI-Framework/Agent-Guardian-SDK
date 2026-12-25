@@ -31,6 +31,8 @@ RUN_COLUMNS = (
     "last_heartbeat_at",
     "dropped_count",
     "exit_status",
+    "supervision_level",
+    "coverage",
 )
 
 EVENT_COLUMNS = (
@@ -99,10 +101,20 @@ def load_fallback_db(target_db: Path, backup_db: Path) -> tuple[int, int]:
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute("DELETE FROM events")
+            conn.execute("DELETE FROM run_hooks")
             conn.execute("DELETE FROM runs")
             conn.execute(
                 f"INSERT INTO runs ({run_col_list}) SELECT {run_col_list} FROM fb.runs"
             )
+            fb_tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM fb.sqlite_master WHERE type='table'").fetchall()
+            }
+            if "run_hooks" in fb_tables:
+                conn.execute(
+                    "INSERT INTO run_hooks (run_id, hook_name, library, version, state, reason) "
+                    "SELECT run_id, hook_name, library, version, state, reason FROM fb.run_hooks"
+                )
             conn.execute(
                 f"INSERT INTO events ({col_list}) SELECT {col_list} FROM fb.events ORDER BY row_id ASC"
             )

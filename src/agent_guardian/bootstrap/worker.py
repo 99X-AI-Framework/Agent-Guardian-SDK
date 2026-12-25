@@ -6,9 +6,15 @@ import atexit
 from datetime import datetime, timezone
 import os
 import threading
-from typing import Any
+from typing import Any, Sequence
 import uuid
 
+from agent_guardian.bootstrap.hook_report import (
+    PROTOCOL_V1_0_UNAVAILABLE_NOTE,
+    BootstrapEvaluation,
+    HookStatus,
+    evaluate_hook_report,
+)
 from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
 from agent_guardian.bootstrap.sender import (
     DEFAULT_CONNECT_TIMEOUT_SEC,
@@ -87,6 +93,9 @@ class Worker:
         self._started = False
         self._shutdown_done = False
         self._exit_status = 0  # REQ-1.8: default normal exit status is 0 unless exit/exception hooks record otherwise
+        self.hook_statuses: list[HookStatus] = []
+        self.bootstrap_evaluation: BootstrapEvaluation | None = None
+        self.bootstrap_report_note: str | None = None
         self._stop_event = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
 
@@ -171,6 +180,42 @@ class Worker:
             "queue_depth": self.sender.queue_depth,
         }
         envelope = self.build_envelope("HEARTBEAT", payload, step_id="step-0")
+        self.sender.enqueue(envelope)
+        return envelope
+
+    @safe_telemetry
+    def report_bootstrap_status(
+        self,
+        hooks: Sequence[HookStatus],
+        *,
+        checkpointer_detected: bool = False,
+        unsupported_transports: Sequence[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Compute supervision level and emit BOOTSTRAP_STATUS under v1.1 (REQ-1.3, REQ-1.4, SRS 2.1).
+
+        When running protocol 1.0, skips wire emission and records 'report unavailable (protocol 1.0)'.
+        """
+        hook_list = list(hooks)
+        evaluation = evaluate_hook_report(
+            hook_list,
+            checkpointer_detected=checkpointer_detected,
+        )
+        self.hook_statuses = hook_list
+        self.bootstrap_evaluation = evaluation
+
+        if self.protocol_version == "1.0":
+            self.bootstrap_report_note = PROTOCOL_V1_0_UNAVAILABLE_NOTE
+            return None
+
+        self.bootstrap_report_note = None
+        payload: dict[str, Any] = {
+            "supervision_level": evaluation.supervision_level,
+            "coverage": evaluation.coverage,
+            "checkpointer_detected": bool(checkpointer_detected),
+            "unsupported_transports": list(unsupported_transports or []),
+            "hooks": [h.to_dict() for h in hook_list],
+        }
+        envelope = self.build_envelope("BOOTSTRAP_STATUS", payload, step_id="step-0")
         self.sender.enqueue(envelope)
         return envelope
 

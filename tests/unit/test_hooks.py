@@ -955,8 +955,10 @@ def test_hooks_skip_gracefully_when_optional_libraries_missing(monkeypatch, caps
     monkeypatch.setattr(builtins, "__import__", _blocked_import)
 
     worker = _StubWorker()
-    assert install_httpx_hook(worker) is False
-    assert install_langchain_hook(worker) is False
+    httpx_status = install_httpx_hook(worker)
+    lc_status = install_langchain_hook(worker)
+    assert not httpx_status and httpx_status.state == "SKIPPED_NOT_INSTALLED"
+    assert not lc_status and lc_status.state == "SKIPPED_NOT_INSTALLED"
 
     err = capsys.readouterr().err
     assert "[Agent Guardian Warning]" in err

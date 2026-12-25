@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -14,6 +15,13 @@ import time
 from typing import Any, Callable, Sequence
 import uuid
 
+from agent_guardian.bootstrap.hook_report import (
+    PROTOCOL_V1_0_UNAVAILABLE_NOTE,
+    HookStatus,
+    evaluate_hook_report,
+    format_coverage_line,
+    format_unavailable_line,
+)
 from agent_guardian.bootstrap.hooks.langchain_callbacks import DEFAULT_MAX_OUTPUT_CHARS
 from agent_guardian.bootstrap.sender import DEFAULT_CONNECT_TIMEOUT_SEC
 
@@ -84,6 +92,15 @@ def _build_supervisor_env() -> dict[str, str]:
     return env
 
 
+def _stderr_for_subprocess() -> Any:
+    """Return sys.stderr if backed by an OS file descriptor, else None (inherit OS stderr)."""
+    try:
+        sys.stderr.fileno()
+        return sys.stderr
+    except Exception:
+        return None
+
+
 def _spawn_supervisor_default(db_path: Path) -> subprocess.Popen[str]:
     cmd = [
         sys.executable,
@@ -97,7 +114,7 @@ def _spawn_supervisor_default(db_path: Path) -> subprocess.Popen[str]:
     return subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
-        stderr=sys.stderr,
+        stderr=_stderr_for_subprocess(),
         text=True,
         bufsize=1,
         env=_build_supervisor_env(),
@@ -207,6 +224,100 @@ def _resolve_agent_command(command: Sequence[str]) -> list[str]:
     return cmd
 
 
+def _open_db_readonly(db_path: Path) -> sqlite3.Connection:
+    """REQ-4.3: Open SQLite strictly read-only (URI mode=ro); Launcher must never write to SQLite."""
+    ro_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    return sqlite3.connect(ro_uri, uri=True, timeout=1.0)
+
+
+def _read_bootstrap_record_readonly(
+    db_path: Path,
+    run_id: str,
+) -> tuple[int | None, str | None, list[HookStatus]] | None:
+    """Query runs and run_hooks read-only for run_id's BOOTSTRAP_STATUS record."""
+    if not db_path.exists():
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_db_readonly(db_path)
+        run_row = conn.execute(
+            "SELECT supervision_level, coverage FROM runs WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if run_row is None or (run_row[0] is None and run_row[1] is None):
+            return None
+        hook_rows = conn.execute(
+            "SELECT hook_name, library, version, state, reason FROM run_hooks WHERE run_id = ? ORDER BY rowid ASC",
+            (run_id,),
+        ).fetchall()
+        hooks = [
+            HookStatus(
+                hook_name=str(r[0]),
+                library=str(r[1]),
+                detected_version=str(r[2]) if r[2] is not None else None,
+                state=str(r[3]),
+                reason=str(r[4]) if r[4] is not None else None,
+            )
+            for r in hook_rows
+        ]
+        return (run_row[0], run_row[1], hooks)
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _poll_bootstrap_confirmation(
+    *,
+    db_path: Path,
+    run_id: str,
+    connect_timeout: float,
+    protocol_version: str,
+    agent_proc: subprocess.Popen[Any],
+    stop_event: threading.Event,
+) -> None:
+    """REQ-1.3, REQ-1.4, SRS 3.1.1, SRS 4.1: Poll SQLite read-only until worker confirms or connect_timeout expires."""
+    bounded_timeout = max(0.05, float(connect_timeout))
+    deadline = time.monotonic() + bounded_timeout
+    post_exit_deadline: float | None = None
+
+    while not stop_event.is_set():
+        record = _read_bootstrap_record_readonly(db_path, run_id)
+        if record is not None:
+            stored_level, _stored_coverage, hooks = record
+            evaluation = evaluate_hook_report(
+                hooks,
+                checkpointer_detected=(stored_level == 3),
+            )
+            print(format_coverage_line(evaluation), file=sys.stderr, flush=True)
+            return
+
+        now = time.monotonic()
+        if now >= deadline:
+            break
+
+        if agent_proc.poll() is not None:
+            if post_exit_deadline is None:
+                post_exit_deadline = min(deadline, now + 0.4)
+            elif now >= post_exit_deadline:
+                break
+
+        stop_event.wait(timeout=0.025)
+
+    if stop_event.is_set():
+        return
+
+    if protocol_version == "1.0":
+        cause = PROTOCOL_V1_0_UNAVAILABLE_NOTE
+    else:
+        cause = f"bootstrap did not confirm within {connect_timeout:.1f}s"
+    print(format_unavailable_line(cause), file=sys.stderr, flush=True)
+
+
 def build_agent_env(
     port: int | None,
     run_id: str | None,
@@ -214,6 +325,7 @@ def build_agent_env(
     db_path: str | Path | None = None,
     connect_timeout: float | None = DEFAULT_CONNECT_TIMEOUT_SEC,
     max_output_chars: int | None = None,
+    protocol_version: str | None = None,
 ) -> dict[str, str]:
     """Prepare the child agent environment with PYTHONPATH injection and GUARDIAN_* variables."""
     env = dict(base_env if base_env is not None else os.environ)
@@ -222,6 +334,7 @@ def build_agent_env(
         env.pop("GUARDIAN_RUN_ID", None)
         env.pop("GUARDIAN_CONNECT_TIMEOUT_SEC", None)
         env.pop("GUARDIAN_MAX_OUTPUT_CHARS", None)
+        env.pop("GUARDIAN_PROTOCOL_VERSION", None)
         return env
 
     inject_dir = str(Path(__file__).resolve().parents[1] / "bootstrap" / "inject")
@@ -242,6 +355,11 @@ def build_agent_env(
         env["GUARDIAN_MAX_OUTPUT_CHARS"] = str(max_output_chars)
     elif "GUARDIAN_MAX_OUTPUT_CHARS" not in env:
         env["GUARDIAN_MAX_OUTPUT_CHARS"] = str(DEFAULT_MAX_OUTPUT_CHARS)
+    # REQ-1.3, REQ-5.5: default launched runs to protocol "1.1" so BOOTSTRAP_STATUS is reported.
+    if protocol_version is not None:
+        env["GUARDIAN_PROTOCOL_VERSION"] = str(protocol_version)
+    elif "GUARDIAN_PROTOCOL_VERSION" not in env:
+        env["GUARDIAN_PROTOCOL_VERSION"] = "1.1"
     if db_path is not None:
         env["GUARDIAN_DB_PATH"] = str(db_path)
     return env
@@ -265,6 +383,8 @@ def launch_agent(
     spawner = supervisor_spawner or _spawn_supervisor_default
     supervisor_proc: subprocess.Popen[str] | None = None
     agent_proc: subprocess.Popen[Any] | None = None
+    confirm_thread: threading.Thread | None = None
+    confirm_stop_event = threading.Event()
     interrupted = False
     port: int | None = None
     failure_cause: str | None = None
@@ -299,13 +419,14 @@ def launch_agent(
         if port is None:
             cause_text = failure_cause or "unknown readiness failure"
             print(
-                f"[Agent Guardian] Coverage: UNAVAILABLE (Supervisor failed to confirm ready within {connect_timeout:.1f}s: {cause_text}). Launching agent unsupervised (fail-open).",
+                f"[Agent Guardian] Coverage: UNAVAILABLE cause: Supervisor not ready ({cause_text}). Launching agent unsupervised (fail-open).",
                 file=sys.stderr,
                 flush=True,
             )
             _cleanup_supervisor(supervisor_proc, graceful_timeout=0.1)
             supervisor_proc = None
             agent_env = build_agent_env(port=None, run_id=None)
+            active_protocol_version = "1.0"
         else:
             agent_env = build_agent_env(
                 port=port,
@@ -314,13 +435,32 @@ def launch_agent(
                 connect_timeout=connect_timeout,
                 max_output_chars=max_output_chars,
             )
+            active_protocol_version = agent_env.get("GUARDIAN_PROTOCOL_VERSION", "1.1")
 
         # REQ-1.8: use Popen + poll/sleep slices so Ctrl+C (Windows sigint_event & POSIX EINTR)
         # and SIGTERM wake immediately and cleanly terminate child and Supervisor.
         agent_proc = subprocess.Popen(resolved_cmd, env=agent_env)
+        if port is not None:
+            confirm_thread = threading.Thread(
+                target=_poll_bootstrap_confirmation,
+                kwargs={
+                    "db_path": resolved_db,
+                    "run_id": resolved_run_id,
+                    "connect_timeout": connect_timeout,
+                    "protocol_version": active_protocol_version,
+                    "agent_proc": agent_proc,
+                    "stop_event": confirm_stop_event,
+                },
+                name="guardian-bootstrap-confirm",
+                daemon=True,
+            )
+            confirm_thread.start()
+
         while True:
             rc = agent_proc.poll()
             if rc is not None:
+                if confirm_thread is not None:
+                    confirm_thread.join(timeout=max(0.2, float(connect_timeout) + 0.5))
                 return int(rc)
             time.sleep(0.05)
     except KeyboardInterrupt:
@@ -344,6 +484,9 @@ def launch_agent(
             return int(child_rc)
         return 128 + sig_exc.signum
     finally:
+        confirm_stop_event.set()
+        if confirm_thread is not None and confirm_thread.is_alive():
+            confirm_thread.join(timeout=0.2)
         if installed_sigterm:
             try:
                 signal.signal(signal.SIGTERM, previous_sigterm)

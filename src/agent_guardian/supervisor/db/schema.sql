@@ -28,6 +28,18 @@ CREATE TABLE IF NOT EXISTS runs (
     ended_at TEXT,
     last_heartbeat_at TEXT,
     dropped_count INTEGER NOT NULL DEFAULT 0,
-    exit_status INTEGER
+    exit_status INTEGER,
+    supervision_level INTEGER,
+    coverage TEXT
+);
+
+CREATE TABLE IF NOT EXISTS run_hooks (
+    run_id TEXT NOT NULL,
+    hook_name TEXT NOT NULL,
+    library TEXT NOT NULL,
+    version TEXT,
+    state TEXT NOT NULL,
+    reason TEXT,
+    PRIMARY KEY (run_id, hook_name)
 );
 

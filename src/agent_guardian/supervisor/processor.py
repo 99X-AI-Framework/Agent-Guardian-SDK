@@ -48,7 +48,8 @@ class Processor:
         if self._conn is None:
             raise RuntimeError("Processor database connection is not open")
         event_type = msg["event_type"]
-        if event_type in {"RUN_START", "HEARTBEAT", "RUN_END"}:
+        # INTEGRATION(M1->M4): route v1.1 BOOTSTRAP_STATUS lifecycle report to update_run (REQ-1.3, REQ-4.3).
+        if event_type in {"RUN_START", "HEARTBEAT", "RUN_END", "BOOTSTRAP_STATUS"}:
             self.update_run(self._conn, msg)
         else:
             event = self.normalize(msg)
