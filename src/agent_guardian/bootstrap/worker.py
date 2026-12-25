@@ -10,7 +10,11 @@ from typing import Any
 import uuid
 
 from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
-from agent_guardian.bootstrap.sender import Sender
+from agent_guardian.bootstrap.sender import (
+    DEFAULT_CONNECT_TIMEOUT_SEC,
+    Sender,
+    parse_connect_timeout,
+)
 
 
 LIFECYCLE_EVENTS = {"RUN_START", "RUN_END", "HEARTBEAT"}
@@ -25,6 +29,7 @@ class Worker:
         run_id: str | None = None,
         *,
         heartbeat_interval: float = 5.0,
+        connect_timeout: float | str | None = None,
         sender: Sender | None = None,
     ) -> None:
         resolved_port = port if port is not None else os.environ.get("GUARDIAN_PORT")
@@ -34,10 +39,23 @@ class Worker:
         if resolved_run_id is None or str(resolved_run_id).strip() == "":
             raise ValueError("Worker requires 'run_id' argument or GUARDIAN_RUN_ID environment variable")
 
+        raw_connect_timeout = (
+            connect_timeout
+            if connect_timeout is not None
+            else os.environ.get("GUARDIAN_CONNECT_TIMEOUT_SEC")
+        )
         self.port = int(resolved_port)
         self.run_id = str(resolved_run_id)
         self.heartbeat_interval = float(heartbeat_interval)
-        self.sender = sender if sender is not None else Sender(port=self.port)
+        self.connect_timeout = parse_connect_timeout(
+            raw_connect_timeout,
+            default=DEFAULT_CONNECT_TIMEOUT_SEC,
+        )
+        self.sender = (
+            sender
+            if sender is not None
+            else Sender(port=self.port, connect_timeout=self.connect_timeout)
+        )
 
         self._counter_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()

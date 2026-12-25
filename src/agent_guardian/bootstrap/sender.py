@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import math
 import queue
+import select
 import socket
 import struct
 import threading
@@ -13,6 +16,36 @@ from typing import Any
 
 MAX_MESSAGE_BYTES = 1_048_576
 DEFAULT_QUEUE_MAXSIZE = 1000
+DEFAULT_CONNECT_TIMEOUT_SEC = 5.0  # SRS 5.1: IPC connect timeout defaults to 5 seconds (configurable)
+
+_INPROGRESS_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EINPROGRESS", None),
+        getattr(errno, "EALREADY", None),
+        getattr(errno, "EWOULDBLOCK", None),
+        getattr(errno, "WSAEWOULDBLOCK", 10035),
+        getattr(errno, "WSAEINPROGRESS", 10036),
+        getattr(errno, "WSAEALREADY", 10037),
+    )
+    if code is not None
+)
+
+
+def parse_connect_timeout(
+    value: Any,
+    default: float = DEFAULT_CONNECT_TIMEOUT_SEC,
+) -> float:
+    """Parse a positive finite connect timeout in seconds, falling back to default (SRS 5.1)."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return default
+    return parsed
 
 
 def encode_frame(message: dict[str, Any]) -> bytes:
@@ -34,7 +67,7 @@ class Sender:
         port: int | str,
         host: str | int = "127.0.0.1",
         maxsize: int = DEFAULT_QUEUE_MAXSIZE,
-        connect_timeout: float = 1.0,
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_SEC,
         io_timeout: float = 1.0,
         auto_start: bool = True,
     ) -> None:
@@ -46,7 +79,7 @@ class Sender:
             self.host = str(host)
 
         self.maxsize = maxsize
-        self.connect_timeout = float(connect_timeout)
+        self.connect_timeout = parse_connect_timeout(connect_timeout)
         self.io_timeout = float(io_timeout)
 
         self.queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=maxsize)
@@ -128,6 +161,66 @@ class Sender:
             except Exception:
                 pass
 
+    def _connect_with_budget(self, initial_budget: float) -> socket.socket | None:
+        """Connect within initial_budget while dynamically honouring any shutdown _flush_deadline."""
+        connect_deadline = time.monotonic() + max(0.01, initial_budget)
+        try:
+            addr_infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        except Exception:
+            return None
+
+        for af, socktype, proto, _, sockaddr in addr_infos:
+            if self._deadline_expired() or time.monotonic() >= connect_deadline:
+                return None
+
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                sock.setblocking(False)
+                err = sock.connect_ex(sockaddr)
+                if err == 0:
+                    sock.settimeout(self._remaining_budget(self.io_timeout))
+                    return sock
+                if err not in _INPROGRESS_ERRNOS:
+                    sock.close()
+                    sock = None
+                    continue
+
+                while True:
+                    effective_deadline = connect_deadline
+                    flush_deadline = self._flush_deadline
+                    if flush_deadline is not None:
+                        effective_deadline = min(effective_deadline, flush_deadline)
+                    remaining = effective_deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        sock.close()
+                        sock = None
+                        return None
+
+                    _, writable, exceptional = select.select(
+                        [],
+                        [sock],
+                        [sock],
+                        min(0.05, remaining),
+                    )
+                    if writable or exceptional:
+                        so_error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        if so_error == 0 and not (exceptional and not writable):
+                            sock.settimeout(self._remaining_budget(self.io_timeout))
+                            return sock
+                        sock.close()
+                        sock = None
+                        break
+            except Exception:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                sock = None
+
+        return None
+
     def _ensure_connected(self) -> socket.socket | None:
         if self._sock is not None:
             return self._sock
@@ -137,16 +230,15 @@ class Sender:
             return None
 
         timeout = self._remaining_budget(self.connect_timeout)
-        try:
-            sock = socket.create_connection((self.host, self.port), timeout=timeout)
-            sock.settimeout(self._remaining_budget(self.io_timeout))
+        sock = self._connect_with_budget(timeout)
+        if sock is not None:
             self._sock = sock
             self._connect_failed = False
             return sock
-        except Exception:
-            self._connect_failed = True
-            self._close_socket()
-            return None
+
+        self._connect_failed = True
+        self._close_socket()
+        return None
 
     def _send_raw_message(self, message: dict[str, Any]) -> bool:
         try:
@@ -228,7 +320,7 @@ class Sender:
 
             if self._thread.is_alive() and threading.current_thread() is not self._thread:
                 remaining = max(0.0, deadline - time.monotonic())
-                self._thread.join(timeout=remaining)
+                self._thread.join(timeout=remaining + 0.05)
 
             if self._thread.is_alive():
                 self._close_socket()

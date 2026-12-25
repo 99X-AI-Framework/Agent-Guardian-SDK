@@ -9,8 +9,6 @@ import time
 from typing import Any
 import uuid
 
-import httpx
-
 from agent_guardian.bootstrap.context import current_correlation_id, current_step_id
 from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
 
@@ -247,14 +245,20 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
     return (mod, orig_sync_send, orig_async_send)
 
 
-def install_httpx_hook(worker: Any = None) -> None:
+def install_httpx_hook(worker: Any = None) -> bool:
     """Idempotently patch httpx (and httpx2 if installed) Client.send and AsyncClient.send."""
     global _IS_PATCHED, _ACTIVE_WORKER
+
+    try:
+        import httpx
+    except Exception as exc:
+        log_telemetry_warning("httpx is not available; skipping HTTPX hook", exc)
+        return False
 
     with _PATCH_LOCK:
         _ACTIVE_WORKER = worker
         if _IS_PATCHED and getattr(httpx.Client.send, "_agent_guardian_patched", False):
-            return
+            return True
 
         modules: list[Any] = [httpx]
         try:
@@ -270,6 +274,7 @@ def install_httpx_hook(worker: Any = None) -> None:
                 _ORIGINAL_SENDS.append(record)
 
         _IS_PATCHED = True
+        return True
 
 
 def uninstall_httpx_hook() -> None:

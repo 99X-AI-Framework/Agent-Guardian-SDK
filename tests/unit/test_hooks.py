@@ -22,12 +22,18 @@ from agent_guardian.bootstrap.hooks.httpx_hook import (
     uninstall_httpx_hook,
 )
 from agent_guardian.bootstrap.hooks.langchain_callbacks import (
+    DEFAULT_MAX_OUTPUT_CHARS,
     install_langchain_hook,
+    parse_max_output_chars,
     run_spike_i03,
     uninstall_langchain_hook,
 )
 from agent_guardian.bootstrap.worker import Worker
-from agent_guardian.cli.launcher import launch_agent
+from agent_guardian.cli.launcher import (
+    _resolve_agent_command,
+    build_agent_env,
+    launch_agent,
+)
 from agent_guardian.cli.main import main as cli_main
 from agent_guardian.contract import validate_worker_message
 from agent_guardian.supervisor.tcp_server import IngestServer
@@ -557,10 +563,405 @@ def test_worker_env_var_fallback_and_validation(monkeypatch):
     worker = Worker()
     assert worker.port == 19876
     assert worker.run_id == "run-from-env"
+    assert worker.connect_timeout == 5.0
+    assert worker.sender.connect_timeout == 5.0
+
+    monkeypatch.setenv("GUARDIAN_CONNECT_TIMEOUT_SEC", "3.5")
+    worker_custom = Worker()
+    assert worker_custom.connect_timeout == 3.5
+    assert worker_custom.sender.connect_timeout == 3.5
+
+    monkeypatch.setenv("GUARDIAN_CONNECT_TIMEOUT_SEC", "-2")
+    worker_invalid = Worker()
+    assert worker_invalid.connect_timeout == 5.0
+    assert worker_invalid.sender.connect_timeout == 5.0
 
     monkeypatch.delenv("GUARDIAN_PORT", raising=False)
     with pytest.raises(ValueError, match="GUARDIAN_PORT"):
         Worker()
+
+
+def test_build_agent_env_propagates_and_clears_connect_timeout():
+    default_env = build_agent_env(port=19100, run_id="run-env-default", base_env={})
+    assert default_env["GUARDIAN_CONNECT_TIMEOUT_SEC"] == "5.0"
+
+    custom_env = build_agent_env(
+        port=19100,
+        run_id="run-env-custom",
+        base_env={},
+        connect_timeout=2.75,
+    )
+    assert custom_env["GUARDIAN_CONNECT_TIMEOUT_SEC"] == "2.75"
+
+    unsupervised_env = build_agent_env(
+        port=None,
+        run_id=None,
+        base_env={"GUARDIAN_CONNECT_TIMEOUT_SEC": "2.75", "GUARDIAN_PORT": "19100"},
+    )
+    assert "GUARDIAN_CONNECT_TIMEOUT_SEC" not in unsupervised_env
+    assert "GUARDIAN_PORT" not in unsupervised_env
+
+
+@pytest.mark.parametrize(
+    ("raw_timeout", "expected_timeout"),
+    [
+        ("2.75", 2.75),
+        ("0", 5.0),
+        ("-3.5", 5.0),
+        ("not-a-float", 5.0),
+    ],
+)
+def test_sitecustomize_parses_and_pops_connect_timeout_env(raw_timeout: str, expected_timeout: float):
+    received: queue.Queue[bytes] = queue.Queue(maxsize=100)
+    server = IngestServer(0, received)
+    server.start()
+    try:
+        port = server.server_address[1]
+        inject_dir = str(Path(__file__).resolve().parents[2] / "src" / "agent_guardian" / "bootstrap" / "inject")
+        env = os.environ.copy()
+        existing_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{inject_dir}{os.pathsep}{existing_py}" if existing_py else inject_dir
+        env["GUARDIAN_PORT"] = str(port)
+        env["GUARDIAN_RUN_ID"] = "run-timeout-env"
+        env["GUARDIAN_CONNECT_TIMEOUT_SEC"] = raw_timeout
+
+        code = (
+            "import os, sitecustomize; "
+            "assert 'GUARDIAN_CONNECT_TIMEOUT_SEC' not in os.environ; "
+            f"assert sitecustomize._ACTIVE_WORKER.sender.connect_timeout == {expected_timeout!r}"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=10)
+        assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    finally:
+        server.stop()
+
+
+def test_cli_launcher_passes_connect_timeout_to_child_worker(tmp_path: Path):
+    db_file = tmp_path / "timeout_prop.db"
+    marker_file = tmp_path / "worker_timeout.txt"
+    agent_code = (
+        "import os, pathlib, sitecustomize\n"
+        "assert 'GUARDIAN_CONNECT_TIMEOUT_SEC' not in os.environ\n"
+        f"pathlib.Path({str(marker_file)!r}).write_text(str(sitecustomize._ACTIVE_WORKER.sender.connect_timeout))\n"
+    )
+    rc = cli_main(
+        [
+            "run",
+            "--db",
+            str(db_file),
+            "--connect-timeout",
+            "3.25",
+            "--",
+            "python",
+            "-c",
+            agent_code,
+        ]
+    )
+    assert rc == 0
+    assert float(marker_file.read_text()) == 3.25
+
+
+@pytest.mark.parametrize(
+    "bad_bound",
+    [None, 0, -1, -250, "", "  ", "abc", "12.5", "nan", True, False],
+)
+def test_parse_max_output_chars_invalid_falls_back_to_500(bad_bound):
+    assert DEFAULT_MAX_OUTPUT_CHARS == 500
+    assert parse_max_output_chars(bad_bound) == 500
+
+
+def test_langchain_hook_output_sample_default_500_and_custom_bound():
+    from langchain_core.tools import tool
+
+    @tool
+    def verbose_tool(char: str) -> str:
+        """Return a 1200-char string."""
+        return char * 1200
+
+    @tool
+    async def async_verbose_tool(char: str) -> str:
+        """Return a 1200-char string asynchronously."""
+        return char * 1200
+
+    @tool
+    def verbose_error_tool() -> str:
+        """Raise a long error message."""
+        raise RuntimeError("E" * 600)
+
+    # 1. Default bound stays 500
+    worker_default = _StubWorker()
+    install_langchain_hook(worker_default)
+    verbose_tool.invoke({"char": "x"})
+    assert len(worker_default.messages) == 1
+    assert validate_worker_message(worker_default.messages[0]) == []
+    assert worker_default.messages[0]["payload"]["output_sample"] == "x" * 500
+
+    # 2. Custom bound (including idempotent re-install update) applies to sync, async, and errors
+    worker_custom = _StubWorker()
+    install_langchain_hook(worker_custom, max_output_chars=42)
+    verbose_tool.invoke({"char": "y"})
+    asyncio.run(async_verbose_tool.ainvoke({"char": "z"}))
+    with pytest.raises(RuntimeError):
+        verbose_error_tool.invoke({})
+
+    assert len(worker_custom.messages) == 3
+    for msg in worker_custom.messages:
+        assert validate_worker_message(msg) == []
+    assert worker_custom.messages[0]["payload"]["output_sample"] == "y" * 42
+    assert worker_custom.messages[1]["payload"]["output_sample"] == "z" * 42
+    assert len(worker_custom.messages[2]["payload"]["output_sample"]) == 42
+    assert worker_custom.messages[2]["payload"]["output_sample"].startswith("RuntimeError: E")
+
+    # 3. Invalid bound passed to install_langchain_hook falls back to 500
+    worker_fallback = _StubWorker()
+    install_langchain_hook(worker_fallback, max_output_chars="invalid")
+    verbose_tool.invoke({"char": "w"})
+    assert len(worker_fallback.messages[0]["payload"]["output_sample"]) == 500
+
+
+def test_build_agent_env_propagates_and_clears_max_output_chars():
+    default_env = build_agent_env(port=19100, run_id="run-max-default", base_env={})
+    assert default_env["GUARDIAN_MAX_OUTPUT_CHARS"] == "500"
+
+    custom_env = build_agent_env(
+        port=19100,
+        run_id="run-max-custom",
+        base_env={},
+        max_output_chars=128,
+    )
+    assert custom_env["GUARDIAN_MAX_OUTPUT_CHARS"] == "128"
+
+    preserved_env = build_agent_env(
+        port=19100,
+        run_id="run-max-preserved",
+        base_env={"GUARDIAN_MAX_OUTPUT_CHARS": "96"},
+    )
+    assert preserved_env["GUARDIAN_MAX_OUTPUT_CHARS"] == "96"
+
+    unsupervised_env = build_agent_env(
+        port=None,
+        run_id=None,
+        base_env={"GUARDIAN_MAX_OUTPUT_CHARS": "128", "GUARDIAN_PORT": "19100"},
+    )
+    assert "GUARDIAN_MAX_OUTPUT_CHARS" not in unsupervised_env
+
+
+@pytest.mark.parametrize(
+    ("raw_max_chars", "expected_len"),
+    [
+        ("64", 64),
+        ("0", 500),
+        ("-20", 500),
+        ("not-an-int", 500),
+    ],
+)
+def test_sitecustomize_parses_and_pops_max_output_chars_env(raw_max_chars: str, expected_len: int):
+    received: queue.Queue[bytes] = queue.Queue(maxsize=100)
+    server = IngestServer(0, received)
+    server.start()
+    try:
+        port = server.server_address[1]
+        inject_dir = str(Path(__file__).resolve().parents[2] / "src" / "agent_guardian" / "bootstrap" / "inject")
+        env = os.environ.copy()
+        existing_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{inject_dir}{os.pathsep}{existing_py}" if existing_py else inject_dir
+        env["GUARDIAN_PORT"] = str(port)
+        env["GUARDIAN_RUN_ID"] = "run-max-chars-env"
+        env["GUARDIAN_MAX_OUTPUT_CHARS"] = raw_max_chars
+
+        code = (
+            "import os\n"
+            "from langchain_core.tools import tool\n"
+            "assert 'GUARDIAN_MAX_OUTPUT_CHARS' not in os.environ\n"
+            "@tool\n"
+            "def big_tool(n: int) -> str:\n"
+            "    '''Return n chars.'''\n"
+            "    return 'a' * n\n"
+            "big_tool.invoke({'n': 800})\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, f"stderr: {proc.stderr}"
+
+        deadline = time.monotonic() + 2.0
+        messages: list[dict] = []
+        while time.monotonic() < deadline:
+            while not received.empty():
+                messages.append(json.loads(received.get_nowait().decode("utf-8")))
+            if messages and messages[-1]["event_type"] == "RUN_END":
+                break
+            time.sleep(0.01)
+
+        tool_msgs = [m for m in messages if m["event_type"] == "TOOL_EXECUTION"]
+        assert len(tool_msgs) == 1
+        assert validate_worker_message(tool_msgs[0]) == []
+        assert tool_msgs[0]["payload"]["output_sample"] == "a" * expected_len
+    finally:
+        server.stop()
+
+
+def test_sitecustomize_chains_to_preexisting_user_sitecustomize(tmp_path: Path):
+    received: queue.Queue[bytes] = queue.Queue(maxsize=100)
+    server = IngestServer(0, received)
+    server.start()
+    try:
+        port = server.server_address[1]
+        user_site_dir = tmp_path / "user_venv_site"
+        user_site_dir.mkdir(parents=True, exist_ok=True)
+        marker_file = tmp_path / "user_sitecustomize_marker.txt"
+
+        user_sitecustomize = user_site_dir / "sitecustomize.py"
+        user_sitecustomize.write_text(
+            "import pathlib, sys\n"
+            "USER_SITE_RAN = True\n"
+            f"pathlib.Path({str(marker_file)!r}).write_text(f'{{__name__}}:{{sys.modules[\"sitecustomize\"] is sys.modules[__name__]}}')\n",
+            encoding="utf-8",
+        )
+
+        inject_dir = str(Path(__file__).resolve().parents[2] / "src" / "agent_guardian" / "bootstrap" / "inject")
+        env = os.environ.copy()
+        existing_py = env.get("PYTHONPATH", "")
+        parts = [inject_dir, str(user_site_dir)]
+        if existing_py:
+            parts.append(existing_py)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+        env["GUARDIAN_PORT"] = str(port)
+        env["GUARDIAN_RUN_ID"] = "run-sitecustomize-chain-001"
+
+        code = (
+            "import sitecustomize; "
+            "assert getattr(sitecustomize, 'USER_SITE_RAN', False) is True"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=10)
+        assert proc.returncode == 0, f"stderr: {proc.stderr}"
+
+        # (b) User's sitecustomize ran under the name 'sitecustomize' and wrote its marker file
+        assert marker_file.exists()
+        assert marker_file.read_text(encoding="utf-8") == "sitecustomize:True"
+
+        # (a) Guardian bootstrap also ran and delivered valid lifecycle telemetry
+        deadline = time.monotonic() + 2.0
+        messages: list[dict] = []
+        while time.monotonic() < deadline:
+            while not received.empty():
+                messages.append(json.loads(received.get_nowait().decode("utf-8")))
+            if messages and messages[-1]["event_type"] == "RUN_END":
+                break
+            time.sleep(0.01)
+
+        assert [m["event_type"] for m in messages] == ["RUN_START", "RUN_END"]
+        for msg in messages:
+            assert validate_worker_message(msg) == []
+            assert msg["run_id"] == "run-sitecustomize-chain-001"
+    finally:
+        server.stop()
+
+
+def test_sitecustomize_chained_exception_logs_warning_and_never_crashes(tmp_path: Path):
+    received: queue.Queue[bytes] = queue.Queue(maxsize=100)
+    server = IngestServer(0, received)
+    server.start()
+    try:
+        port = server.server_address[1]
+        broken_site_dir = tmp_path / "broken_user_site"
+        broken_site_dir.mkdir(parents=True, exist_ok=True)
+        (broken_site_dir / "sitecustomize.py").write_text(
+            "raise RuntimeError('broken user sitecustomize')\n",
+            encoding="utf-8",
+        )
+
+        inject_dir = str(Path(__file__).resolve().parents[2] / "src" / "agent_guardian" / "bootstrap" / "inject")
+        env = os.environ.copy()
+        existing_py = env.get("PYTHONPATH", "")
+        parts = [inject_dir, str(broken_site_dir)]
+        if existing_py:
+            parts.append(existing_py)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+        env["GUARDIAN_PORT"] = str(port)
+        env["GUARDIAN_RUN_ID"] = "run-sitecustomize-broken-001"
+
+        proc = subprocess.run(
+            [sys.executable, "-c", "print('agent-ran-fine')"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert proc.returncode == 0
+        assert "agent-ran-fine" in proc.stdout
+        assert "[Agent Guardian Warning]" in proc.stderr
+        assert "broken user sitecustomize" in proc.stderr
+
+        deadline = time.monotonic() + 2.0
+        messages: list[dict] = []
+        while time.monotonic() < deadline:
+            while not received.empty():
+                messages.append(json.loads(received.get_nowait().decode("utf-8")))
+            if messages and messages[-1]["event_type"] == "RUN_END":
+                break
+            time.sleep(0.01)
+
+        assert [m["event_type"] for m in messages] == ["RUN_START", "RUN_END"]
+    finally:
+        server.stop()
+
+
+def test_resolve_agent_command_resolvable_python_passes_unchanged(monkeypatch, capsys):
+    monkeypatch.setattr("agent_guardian.cli.launcher.shutil.which", lambda name: f"/fake/venv/bin/{name}")
+
+    cmd = _resolve_agent_command(["python", "my_agent.py", "--prompt", "hello world", "--flag='x'"])
+    assert cmd == ["python", "my_agent.py", "--prompt", "hello world", "--flag='x'"]
+    assert capsys.readouterr().err == ""
+
+    cmd_with_sep = _resolve_agent_command(["--", "python3", "-m", "my_pkg", "--ui"])
+    assert cmd_with_sep == ["python3", "-m", "my_pkg", "--ui"]
+    assert capsys.readouterr().err == ""
+
+
+def test_resolve_agent_command_unresolvable_python_substituted_with_notice(monkeypatch, capsys):
+    monkeypatch.setattr("agent_guardian.cli.launcher.shutil.which", lambda _name: None)
+
+    cmd = _resolve_agent_command(["python", "my_agent.py", "--arg", "two words"])
+    assert cmd == [sys.executable, "my_agent.py", "--arg", "two words"]
+    captured = capsys.readouterr()
+    assert captured.err.strip() == f"[Agent Guardian] 'python' not found on PATH; using {sys.executable}"
+
+
+def test_resolve_agent_command_non_python_commands_untouched(monkeypatch, capsys):
+    monkeypatch.setattr("agent_guardian.cli.launcher.shutil.which", lambda _name: None)
+
+    uv_cmd = _resolve_agent_command(["uv", "run", "python", "my_agent.py", "--opt", "a b"])
+    assert uv_cmd == ["uv", "run", "python", "my_agent.py", "--opt", "a b"]
+
+    custom_cmd = _resolve_agent_command(["--", "my-custom-binary", "--config", "path with spaces.yaml"])
+    assert custom_cmd == ["my-custom-binary", "--config", "path with spaces.yaml"]
+    assert capsys.readouterr().err == ""
+
+
+def test_hooks_skip_gracefully_when_optional_libraries_missing(monkeypatch, capsys):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _blocked_import(name: str, *args, **kwargs):
+        if name in {"httpx", "langchain_core", "langchain_core.tools"} or name.startswith("langchain_core."):
+            raise ModuleNotFoundError(f"No module named {name!r}")
+        return real_import(name, *args, **kwargs)
+
+    uninstall_httpx_hook()
+    uninstall_langchain_hook()
+    monkeypatch.delitem(sys.modules, "httpx", raising=False)
+    monkeypatch.delitem(sys.modules, "langchain_core", raising=False)
+    monkeypatch.delitem(sys.modules, "langchain_core.tools", raising=False)
+    monkeypatch.setattr(builtins, "__import__", _blocked_import)
+
+    worker = _StubWorker()
+    assert install_httpx_hook(worker) is False
+    assert install_langchain_hook(worker) is False
+
+    err = capsys.readouterr().err
+    assert "[Agent Guardian Warning]" in err
+    assert "skipping HTTPX hook" in err
+    assert "skipping LangChain tool hook" in err
 
 
 

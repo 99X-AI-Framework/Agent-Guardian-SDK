@@ -12,11 +12,14 @@ import uuid
 import pytest
 
 from agent_guardian.bootstrap.sender import (
+    DEFAULT_CONNECT_TIMEOUT_SEC,
     DEFAULT_QUEUE_MAXSIZE,
     MAX_MESSAGE_BYTES,
     Sender,
     encode_frame,
+    parse_connect_timeout,
 )
+from agent_guardian.bootstrap.worker import Worker
 from agent_guardian.contract import validate_worker_message
 from agent_guardian.supervisor.tcp_server import IngestServer
 
@@ -159,3 +162,50 @@ def test_dead_supervisor_flush_never_hangs_past_timeout():
 
     assert elapsed < 2.2
     assert sender.dropped_count >= 1
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [None, 0, 0.0, -1, -5.5, "", "abc", "nan", "inf", "-inf", True, False],
+)
+def test_sender_default_connect_timeout_is_5s_and_invalid_values_fallback(bad_value):
+    assert DEFAULT_CONNECT_TIMEOUT_SEC == 5.0
+    default_sender = Sender(port=19999, auto_start=False)
+    assert default_sender.connect_timeout == 5.0
+
+    custom_sender = Sender(port=19999, connect_timeout=2.25, auto_start=False)
+    assert custom_sender.connect_timeout == 2.25
+
+    assert parse_connect_timeout(bad_value) == 5.0
+    fallback_sender = Sender(port=19999, connect_timeout=bad_value, auto_start=False)  # type: ignore[arg-type]
+    assert fallback_sender.connect_timeout == 5.0
+
+
+def test_dead_supervisor_with_default_5s_connect_timeout_respects_flush_budget():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]
+
+    # Default connect_timeout is 5.0s, but a 0.35s flush budget must NOT block for 5s.
+    sender = Sender(port=dead_port)
+    assert sender.connect_timeout == 5.0
+    for i in range(1, 6):
+        sender.enqueue(_make_valid_msg("HEARTBEAT", seq=i, payload={"dropped_count": 0, "queue_depth": 0}))
+    time.sleep(0.05)
+
+    run_end = _make_valid_msg("RUN_END", seq=6, payload={"exit_status": 1})
+    start = time.monotonic()
+    sender.flush(timeout=0.35, final_message=run_end)
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 0.8
+    assert sender.dropped_count >= 1
+
+    # Worker.shutdown() 2.0s flush budget must also bound exit delay when Supervisor is gone.
+    worker = Worker(port=dead_port, run_id="run-dead-budget")
+    assert worker.sender.connect_timeout == 5.0
+    w_start = time.monotonic()
+    worker.start()
+    worker.shutdown(exit_status=0)
+    w_elapsed = time.monotonic() - w_start
+    assert w_elapsed < 2.4

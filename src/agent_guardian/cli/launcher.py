@@ -5,11 +5,15 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
 from typing import Callable, Sequence
 import uuid
+
+from agent_guardian.bootstrap.hooks.langchain_callbacks import DEFAULT_MAX_OUTPUT_CHARS
+from agent_guardian.bootstrap.sender import DEFAULT_CONNECT_TIMEOUT_SEC
 
 
 READY_PATTERN = re.compile(r"GUARDIAN_READY\s+port=(\d+)")
@@ -119,14 +123,39 @@ def _cleanup_supervisor(proc: subprocess.Popen[str] | None, graceful_timeout: fl
                 pass
 
 
+_PYTHON_COMMAND_NAMES = frozenset({"python", "python3", "python.exe", "python3.exe"})
+
+
+def _is_windows_store_stub(resolved_path: str) -> bool:
+    """Return True when a Windows PATH entry is an uninstalled 0-byte WindowsApps Store stub."""
+    if os.name != "nt":
+        return False
+    if "\\microsoft\\windowsapps\\" not in os.path.normcase(resolved_path):
+        return False
+    try:
+        return os.stat(resolved_path).st_size == 0
+    except OSError:
+        return True
+
+
 def _resolve_agent_command(command: Sequence[str]) -> list[str]:
+    """REQ-1.1: Pass the agent command unchanged when resolvable on PATH; substitute sys.executable only when missing."""
     cmd = list(command)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
         raise ValueError("No agent command provided")
-    if cmd[0].lower() in {"python", "python3", "python.exe"}:
-        cmd[0] = sys.executable
+
+    exe = cmd[0]
+    if exe.lower() in _PYTHON_COMMAND_NAMES:
+        resolved = shutil.which(exe)
+        if resolved is None or _is_windows_store_stub(resolved):
+            print(
+                f"[Agent Guardian] '{exe}' not found on PATH; using {sys.executable}",
+                file=sys.stderr,
+                flush=True,
+            )
+            cmd[0] = sys.executable
     return cmd
 
 
@@ -135,12 +164,16 @@ def build_agent_env(
     run_id: str | None,
     base_env: dict[str, str] | None = None,
     db_path: str | Path | None = None,
+    connect_timeout: float | None = DEFAULT_CONNECT_TIMEOUT_SEC,
+    max_output_chars: int | None = None,
 ) -> dict[str, str]:
     """Prepare the child agent environment with PYTHONPATH injection and GUARDIAN_* variables."""
     env = dict(base_env if base_env is not None else os.environ)
     if port is None or run_id is None:
         env.pop("GUARDIAN_PORT", None)
         env.pop("GUARDIAN_RUN_ID", None)
+        env.pop("GUARDIAN_CONNECT_TIMEOUT_SEC", None)
+        env.pop("GUARDIAN_MAX_OUTPUT_CHARS", None)
         return env
 
     inject_dir = str(Path(__file__).resolve().parents[1] / "bootstrap" / "inject")
@@ -152,6 +185,15 @@ def build_agent_env(
     env["PYTHONPATH"] = os.pathsep.join(parts)
     env["GUARDIAN_PORT"] = str(port)
     env["GUARDIAN_RUN_ID"] = str(run_id)
+    if connect_timeout is not None:
+        # SRS 5.1: propagate configured IPC connect timeout to worker bootstrap.
+        env["GUARDIAN_CONNECT_TIMEOUT_SEC"] = str(connect_timeout)
+    # REQ-4.1, REQ-6.4: propagate output_sample truncation bound (default 500).
+    # TODO(M3): Stage 11 wires this to the policy value max_comparison_output_chars.
+    if max_output_chars is not None:
+        env["GUARDIAN_MAX_OUTPUT_CHARS"] = str(max_output_chars)
+    elif "GUARDIAN_MAX_OUTPUT_CHARS" not in env:
+        env["GUARDIAN_MAX_OUTPUT_CHARS"] = str(DEFAULT_MAX_OUTPUT_CHARS)
     if db_path is not None:
         env["GUARDIAN_DB_PATH"] = str(db_path)
     return env
@@ -162,6 +204,7 @@ def launch_agent(
     *,
     db_path: str | Path | None = None,
     connect_timeout: float = 5.0,
+    max_output_chars: int | None = None,
     run_id: str | None = None,
     supervisor_spawner: Callable[[Path], subprocess.Popen[str]] | None = None,
 ) -> int:
@@ -199,7 +242,13 @@ def launch_agent(
             supervisor_proc = None
             agent_env = build_agent_env(port=None, run_id=None)
         else:
-            agent_env = build_agent_env(port=port, run_id=resolved_run_id, db_path=resolved_db)
+            agent_env = build_agent_env(
+                port=port,
+                run_id=resolved_run_id,
+                db_path=resolved_db,
+                connect_timeout=connect_timeout,
+                max_output_chars=max_output_chars,
+            )
 
         completed = subprocess.run(resolved_cmd, env=agent_env)
         return int(completed.returncode)

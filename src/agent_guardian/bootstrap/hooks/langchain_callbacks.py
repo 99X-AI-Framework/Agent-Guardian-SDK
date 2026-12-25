@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import functools
 import json
+import os
 import threading
 import time
 from typing import Any
@@ -27,7 +28,31 @@ _ACTIVE_WORKER: Any = None
 _FALLBACK_LOCK = threading.Lock()
 _FALLBACK_SEQ = 0
 _FALLBACK_STEP = 0
-_MAX_OUTPUT_SAMPLE_LEN = 500
+# REQ-4.1, REQ-6.4: bounded output samples truncated to configured bound (default 500).
+# TODO(M3): Stage 11 wires GUARDIAN_MAX_OUTPUT_CHARS to policy max_comparison_output_chars.
+DEFAULT_MAX_OUTPUT_CHARS = 500
+_MAX_OUTPUT_SAMPLE_LEN = DEFAULT_MAX_OUTPUT_CHARS
+
+
+def parse_max_output_chars(
+    value: Any,
+    default: int = DEFAULT_MAX_OUTPUT_CHARS,
+) -> int:
+    """Parse a positive integer output-sample bound, falling back to default (REQ-4.1, REQ-6.4)."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value if value > 0 else default
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return default
+        try:
+            parsed = int(stripped)
+        except ValueError:
+            return default
+        return parsed if parsed > 0 else default
+    return default
 
 
 def _fallback_next_seq() -> int:
@@ -188,9 +213,22 @@ def run_spike_i03() -> dict[str, bool]:
     }
 
 
-def install_langchain_hook(worker: Any = None) -> bool:
+def install_langchain_hook(
+    worker: Any = None,
+    max_output_chars: int | str | None = None,
+) -> bool:
     """Part B: Idempotently patch BaseTool.invoke and BaseTool.ainvoke."""
-    global _IS_PATCHED, _ORIGINAL_INVOKE, _ORIGINAL_AINVOKE, _ACTIVE_WORKER
+    global _IS_PATCHED, _ORIGINAL_INVOKE, _ORIGINAL_AINVOKE, _ACTIVE_WORKER, _MAX_OUTPUT_SAMPLE_LEN
+
+    raw_bound = (
+        max_output_chars
+        if max_output_chars is not None
+        else os.environ.get("GUARDIAN_MAX_OUTPUT_CHARS")
+    )
+    resolved_bound = parse_max_output_chars(raw_bound, default=DEFAULT_MAX_OUTPUT_CHARS)
+
+    with _PATCH_LOCK:
+        _MAX_OUTPUT_SAMPLE_LEN = resolved_bound
 
     try:
         from langchain_core.tools import BaseTool
@@ -200,6 +238,7 @@ def install_langchain_hook(worker: Any = None) -> bool:
 
     with _PATCH_LOCK:
         _ACTIVE_WORKER = worker
+        _MAX_OUTPUT_SAMPLE_LEN = resolved_bound
         if _IS_PATCHED or getattr(BaseTool.invoke, "_agent_guardian_patched", False):
             _IS_PATCHED = True
             return True
@@ -326,13 +365,15 @@ def install_langchain_hook(worker: Any = None) -> bool:
 
 def uninstall_langchain_hook() -> None:
     """Restore original BaseTool.invoke and BaseTool.ainvoke methods."""
-    global _IS_PATCHED, _ORIGINAL_INVOKE, _ORIGINAL_AINVOKE, _ACTIVE_WORKER
+    global _IS_PATCHED, _ORIGINAL_INVOKE, _ORIGINAL_AINVOKE, _ACTIVE_WORKER, _MAX_OUTPUT_SAMPLE_LEN
 
     try:
         from langchain_core.tools import BaseTool
     except Exception:
-        _IS_PATCHED = False
-        _ACTIVE_WORKER = None
+        with _PATCH_LOCK:
+            _IS_PATCHED = False
+            _ACTIVE_WORKER = None
+            _MAX_OUTPUT_SAMPLE_LEN = DEFAULT_MAX_OUTPUT_CHARS
         return
 
     with _PATCH_LOCK:
@@ -341,3 +382,4 @@ def uninstall_langchain_hook() -> None:
             BaseTool.ainvoke = _ORIGINAL_AINVOKE  # type: ignore[method-assign]
         _IS_PATCHED = False
         _ACTIVE_WORKER = None
+        _MAX_OUTPUT_SAMPLE_LEN = DEFAULT_MAX_OUTPUT_CHARS
