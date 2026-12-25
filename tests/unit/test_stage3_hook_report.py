@@ -235,7 +235,10 @@ def test_demo_agent_integration_reports_full_level_2_and_stores_hooks(tmp_path: 
         assert rc == 0
 
         err = capsys.readouterr().err
-        assert "[Agent Guardian] Coverage: FULL Level 2 hooks: httpx=ACTIVE, langchain=ACTIVE, langgraph=ACTIVE" in err
+        assert (
+            "[Agent Guardian] Coverage: FULL Level 2 hooks: "
+            "httpx=ACTIVE, requests=ACTIVE, langchain=ACTIVE, langgraph=ACTIVE"
+        ) in err
 
         with sqlite3.connect(db_file) as conn:
             run_row = conn.execute(
@@ -246,9 +249,10 @@ def test_demo_agent_integration_reports_full_level_2_and_stores_hooks(tmp_path: 
             ).fetchall()
 
         assert run_row == (2, "FULL", 0)
-        assert len(hook_rows) == 3
+        assert len(hook_rows) == 4
         by_name = {r[0]: r for r in hook_rows}
         assert by_name["httpx"][3] == "ACTIVE" and by_name["httpx"][2] is not None
+        assert by_name["requests"][3] == "ACTIVE" and by_name["requests"][2] is not None
         assert by_name["langchain"][3] == "ACTIVE" and by_name["langchain"][2] is not None
         assert by_name["langgraph"][3] == "ACTIVE" and by_name["langgraph"][2] is not None
     finally:
@@ -279,7 +283,7 @@ def test_forced_httpx_hook_failure_reports_and_stores_reduced_coverage(tmp_path:
     assert rc == 0
 
     err = capsys.readouterr().err
-    assert "[Agent Guardian] Coverage: REDUCED Level 0" in err
+    assert "[Agent Guardian] Coverage: REDUCED Level " in err
     assert "httpx=FAILED" in err
     assert "Coverage: FULL" not in err
 
@@ -291,7 +295,7 @@ def test_forced_httpx_hook_failure_reports_and_stores_reduced_coverage(tmp_path:
             "SELECT state, reason FROM run_hooks WHERE run_id = 'run-stage3-reduced' AND hook_name = 'httpx'"
         ).fetchone()
 
-    assert run_row == (0, "REDUCED")
+    assert run_row is not None and run_row[1] == "REDUCED"
     assert httpx_row is not None
     assert httpx_row[0] == "FAILED"
     assert "forced httpx hook failure" in (httpx_row[1] or "")

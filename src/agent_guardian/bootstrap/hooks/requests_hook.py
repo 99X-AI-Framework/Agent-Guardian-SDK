@@ -1,0 +1,415 @@
+"""Idempotent synchronous requests.Session.send interception hook (REQ-2.1, REQ-2.3, REQ-2.5, REQ-2.6)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import functools
+import threading
+import time
+from typing import Any
+from urllib.parse import urlsplit
+import uuid
+
+from agent_guardian.bootstrap.context import current_correlation_id, current_step_id
+from agent_guardian.bootstrap.hook_report import (
+    HOOK_STATE_ACTIVE,
+    HOOK_STATE_FAILED,
+    HOOK_STATE_SKIPPED,
+    HookStatus,
+    detect_package_version,
+    is_missing_module_error,
+)
+from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
+
+
+_PATCH_LOCK = threading.Lock()
+_IS_PATCHED = False
+_ORIGINAL_SEND: Any = None
+_PATCHED_SESSION_CLS: Any = None
+_ACTIVE_WORKER: Any = None
+
+_FALLBACK_LOCK = threading.Lock()
+_FALLBACK_SEQ = 0
+_FALLBACK_STEP = 0
+
+_IDEMPOTENCY_HEADER_NAMES = frozenset({"idempotency-key", "x-idempotency-key"})
+
+
+def infer_requests_provider(host: str | None, *, protocol_version: str = "1.1") -> str:
+    """Infer contract-compliant LLM_CALL provider from host, using 'requests' fallback under v1.1."""
+    normalized = (host or "").strip().lower()
+    if "openrouter.ai" in normalized or "openrouter" in normalized:
+        return "openrouter"
+    if "openai.com" in normalized or "openai" in normalized:
+        return "openai"
+    if (
+        normalized in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+        or normalized.startswith(("127.", "localhost:", "[::1]:", "0.0.0.0:"))
+    ):
+        return "local"
+    return "httpx" if protocol_version == "1.0" else "requests"
+
+
+def _fallback_next_seq() -> int:
+    global _FALLBACK_SEQ
+    with _FALLBACK_LOCK:
+        _FALLBACK_SEQ += 1
+        return _FALLBACK_SEQ
+
+
+def _fallback_next_step_id() -> str:
+    global _FALLBACK_STEP
+    with _FALLBACK_LOCK:
+        _FALLBACK_STEP += 1
+        return f"step-{_FALLBACK_STEP}"
+
+
+def _allocate_step_id(worker: Any, parent_step_id: str | None, is_transport_detail: bool) -> str:
+    if is_transport_detail and parent_step_id:
+        return parent_step_id
+    if worker is not None and hasattr(worker, "next_step_id") and callable(worker.next_step_id):
+        return str(worker.next_step_id())
+    return _fallback_next_step_id()
+
+
+def _extract_prepared_request_details(request: Any) -> tuple[str, str, str, bool]:
+    """Extract (method, host[:port], path, idempotency_key_present) without reading secret values."""
+    try:
+        method = str(getattr(request, "method", "GET") or "GET").upper()
+    except Exception:
+        method = "GET"
+
+    host = ""
+    path = "/"
+    try:
+        raw_url = str(getattr(request, "url", "") or "")
+        parsed = urlsplit(raw_url)
+        raw_host = parsed.hostname or ""
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if raw_host and port is not None:
+            host = f"[{raw_host}]:{port}" if ":" in raw_host else f"{raw_host}:{port}"
+        else:
+            host = raw_host
+        path = parsed.path or "/"
+    except Exception:
+        host = ""
+        path = "/"
+
+    idempotency_present = False
+    try:
+        headers = getattr(request, "headers", None)
+        if headers is not None and hasattr(headers, "items"):
+            for k, v in headers.items():
+                if str(k).strip().lower() in _IDEMPOTENCY_HEADER_NAMES and str(v or "").strip():
+                    idempotency_present = True
+                    break
+    except Exception:
+        idempotency_present = False
+
+    return method, host, path, idempotency_present
+
+
+def _classify_requests_exception(exc: BaseException, requests_mod: Any) -> str:
+    """Classify requests transport failures, checking Timeout before ConnectionError (ConnectTimeout MRO)."""
+    req_exc = getattr(requests_mod, "exceptions", None)
+    if req_exc is not None:
+        timeout_cls = getattr(req_exc, "Timeout", None)
+        if timeout_cls is not None and isinstance(exc, timeout_cls):
+            return "Timeout"
+        ssl_cls = getattr(req_exc, "SSLError", None)
+        if ssl_cls is not None and isinstance(exc, ssl_cls):
+            return "SSLError"
+        conn_cls = getattr(req_exc, "ConnectionError", None)
+        if conn_cls is not None and isinstance(exc, conn_cls):
+            return "ConnectionError"
+    return type(exc).__name__ or "RequestException"
+
+
+def _extract_response_metadata(response: Any) -> tuple[int | None, str | None]:
+    """Extract (http_status, retry_after) from a requests.Response without consuming body streams."""
+    http_status: int | None = None
+    retry_after: str | None = None
+    if response is None:
+        return None, None
+    try:
+        code = getattr(response, "status_code", None)
+        if isinstance(code, int) and not isinstance(code, bool) and 100 <= code <= 599:
+            http_status = code
+    except Exception:
+        http_status = None
+
+    try:
+        headers = getattr(response, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            raw_ra = headers.get("Retry-After")
+            if raw_ra is not None:
+                stripped = str(raw_ra).strip()
+                if stripped:
+                    retry_after = stripped
+    except Exception:
+        retry_after = None
+
+    return http_status, retry_after
+
+
+def _worker_protocol_version(worker: Any) -> str:
+    ver = getattr(worker, "protocol_version", None)
+    if isinstance(ver, str) and ver in {"1.0", "1.1"}:
+        return ver
+    return "1.1"
+
+
+def _build_and_dispatch(
+    worker: Any,
+    *,
+    protocol_version: str,
+    payload: dict[str, Any],
+    step_id: str,
+    correlation_id: str,
+    parent_correlation_id: str | None,
+) -> None:
+    if worker is None:
+        return
+
+    if hasattr(worker, "build_envelope") and callable(worker.build_envelope):
+        envelope = worker.build_envelope(
+            event_type="LLM_CALL",
+            payload=payload,
+            step_id=step_id,
+            correlation_id=correlation_id,
+            parent_correlation_id=parent_correlation_id,
+        )
+    else:
+        run_id = getattr(worker, "run_id", None) or "run-default"
+        seq = (
+            worker.next_seq()
+            if hasattr(worker, "next_seq") and callable(worker.next_seq)
+            else _fallback_next_seq()
+        )
+        envelope = {
+            "protocol_version": protocol_version,
+            "message_id": str(uuid.uuid4()),
+            "run_id": str(run_id),
+            "step_id": step_id,
+            "correlation_id": correlation_id,
+            "parent_correlation_id": parent_correlation_id,
+            "seq": seq,
+            "event_type": "LLM_CALL",
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "payload": payload,
+        }
+
+    if hasattr(worker, "emit") and callable(worker.emit):
+        worker.emit(envelope)
+    elif hasattr(worker, "enqueue") and callable(worker.enqueue):
+        worker.enqueue(envelope)
+    elif hasattr(worker, "sender") and hasattr(worker.sender, "enqueue"):
+        worker.sender.enqueue(envelope)
+    elif callable(worker):
+        worker(envelope)
+
+
+@safe_telemetry
+def _emit_requests_telemetry(
+    request: Any,
+    *,
+    status: str,
+    http_status: int | None,
+    error_class: str | None,
+    retry_after: str | None,
+    duration_ms: int,
+    parent_corr_id: str | None,
+    parent_step_id: str | None,
+) -> None:
+    worker = _ACTIVE_WORKER
+    if worker is None:
+        return
+
+    proto_ver = _worker_protocol_version(worker)
+    method, host, path, idempotency_present = _extract_prepared_request_details(request)
+    is_transport_detail = parent_corr_id is not None
+    step_id = _allocate_step_id(worker, parent_step_id, is_transport_detail)
+    correlation_id = str(uuid.uuid4())
+
+    payload: dict[str, Any] = {
+        "tool_name": None,
+        "provider": infer_requests_provider(host, protocol_version=proto_ver),
+        "arguments": {
+            "method": method,
+            "host": host,
+            "path": path,
+        },
+        "output_sample": "",
+        "status": status,
+        "duration_ms": max(0, int(duration_ms)),
+        "is_transport_detail": is_transport_detail,
+    }
+    if proto_ver != "1.0":
+        payload["transport"] = "requests"
+        payload["http_status"] = http_status
+        payload["error_class"] = error_class
+        payload["retry_after"] = retry_after
+        payload["idempotency_key_present"] = idempotency_present
+
+    _build_and_dispatch(
+        worker,
+        protocol_version=proto_ver,
+        payload=payload,
+        step_id=step_id,
+        correlation_id=correlation_id,
+        parent_correlation_id=parent_corr_id if is_transport_detail else None,
+    )
+
+
+def install_requests_hook(worker: Any = None) -> HookStatus:
+    """Idempotently patch requests.Session.send (REQ-1.3, REQ-2.1, REQ-2.3, REQ-2.5, REQ-2.6)."""
+    global _IS_PATCHED, _ORIGINAL_SEND, _PATCHED_SESSION_CLS, _ACTIVE_WORKER
+
+    try:
+        import requests
+    except ModuleNotFoundError as exc:
+        if is_missing_module_error(exc, "requests"):
+            log_telemetry_warning("requests is not available; skipping requests hook", exc)
+            return HookStatus(
+                hook_name="requests",
+                library="requests",
+                detected_version=None,
+                state=HOOK_STATE_SKIPPED,
+                reason="requests not installed",
+            )
+        log_telemetry_warning("requests import failed; marking requests hook FAILED", exc)
+        return HookStatus(
+            hook_name="requests",
+            library="requests",
+            detected_version=detect_package_version("requests"),
+            state=HOOK_STATE_FAILED,
+            reason=f"{type(exc).__name__}: {exc}",
+        )
+    except Exception as exc:
+        log_telemetry_warning("requests import failed; marking requests hook FAILED", exc)
+        return HookStatus(
+            hook_name="requests",
+            library="requests",
+            detected_version=detect_package_version("requests"),
+            state=HOOK_STATE_FAILED,
+            reason=f"{type(exc).__name__}: {exc}",
+        )
+
+    detected_ver = detect_package_version("requests", requests)
+
+    try:
+        with _PATCH_LOCK:
+            _ACTIVE_WORKER = worker
+            session_cls = getattr(requests, "Session", None)
+            if session_cls is None or not hasattr(session_cls, "send"):
+                reason = "requests.Session.send attribute missing"
+                log_telemetry_warning(f"requests hook installation failed: {reason}")
+                return HookStatus(
+                    hook_name="requests",
+                    library="requests",
+                    detected_version=detected_ver,
+                    state=HOOK_STATE_FAILED,
+                    reason=reason,
+                )
+
+            if _IS_PATCHED and getattr(session_cls.send, "_agent_guardian_patched", False):
+                return HookStatus(
+                    hook_name="requests",
+                    library="requests",
+                    detected_version=detected_ver,
+                    state=HOOK_STATE_ACTIVE,
+                    reason=None,
+                )
+
+            orig_send = session_cls.send
+
+            @functools.wraps(orig_send)
+            def patched_send(self: Any, request: Any, **kwargs: Any) -> Any:
+                try:
+                    parent_corr_id = current_correlation_id.get()
+                    parent_step_id = current_step_id.get()
+                    start_time = time.perf_counter()
+                except Exception as exc:
+                    log_telemetry_warning("Failed to initialize requests telemetry", exc)
+                    parent_corr_id = None
+                    parent_step_id = None
+                    start_time = 0.0
+
+                status = "ERROR"
+                http_status: int | None = None
+                error_class: str | None = None
+                retry_after: str | None = None
+                try:
+                    # REQ-2.5: forward request and kwargs unchanged; return exact response object.
+                    response = orig_send(self, request, **kwargs)
+                    http_status, retry_after = _extract_response_metadata(response)
+                    status = "ERROR" if (http_status is not None and http_status >= 400) else "SUCCESS"
+                    return response
+                except BaseException as exc:
+                    status = "ERROR"
+                    error_class = _classify_requests_exception(exc, requests)
+                    err_resp = getattr(exc, "response", None)
+                    if err_resp is not None:
+                        http_status, retry_after = _extract_response_metadata(err_resp)
+                    raise
+                finally:
+                    try:
+                        duration_ms = int((time.perf_counter() - start_time) * 1000) if start_time else 0
+                        _emit_requests_telemetry(
+                            request,
+                            status=status,
+                            http_status=http_status,
+                            error_class=error_class,
+                            retry_after=retry_after,
+                            duration_ms=duration_ms,
+                            parent_corr_id=parent_corr_id,
+                            parent_step_id=parent_step_id,
+                        )
+                    except Exception as exc:
+                        log_telemetry_warning("Failed to finalize requests telemetry", exc)
+
+            setattr(patched_send, "_agent_guardian_patched", True)
+            session_cls.send = patched_send
+            _ORIGINAL_SEND = orig_send
+            _PATCHED_SESSION_CLS = session_cls
+            _IS_PATCHED = True
+            return HookStatus(
+                hook_name="requests",
+                library="requests",
+                detected_version=detected_ver,
+                state=HOOK_STATE_ACTIVE,
+                reason=None,
+            )
+    except Exception as exc:
+        log_telemetry_warning("requests hook installation failed", exc)
+        return HookStatus(
+            hook_name="requests",
+            library="requests",
+            detected_version=detected_ver,
+            state=HOOK_STATE_FAILED,
+            reason=f"{type(exc).__name__}: {exc}",
+        )
+
+
+def install_requests_hook_bool(worker: Any = None) -> bool:
+    """Backward-compatible boolean wrapper around install_requests_hook."""
+    return bool(install_requests_hook(worker))
+
+
+def uninstall_requests_hook() -> None:
+    """Restore original requests.Session.send method."""
+    global _IS_PATCHED, _ORIGINAL_SEND, _PATCHED_SESSION_CLS, _ACTIVE_WORKER
+
+    with _PATCH_LOCK:
+        if _IS_PATCHED and _PATCHED_SESSION_CLS is not None and _ORIGINAL_SEND is not None:
+            try:
+                _PATCHED_SESSION_CLS.send = _ORIGINAL_SEND
+            except Exception:
+                pass
+        _IS_PATCHED = False
+        _ORIGINAL_SEND = None
+        _PATCHED_SESSION_CLS = None
+        _ACTIVE_WORKER = None
