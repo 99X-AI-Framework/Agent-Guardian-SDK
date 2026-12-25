@@ -6,6 +6,7 @@ import atexit
 from datetime import datetime, timezone
 import os
 import threading
+import time
 from typing import Any, Sequence
 import uuid
 
@@ -88,6 +89,8 @@ class Worker:
 
         self._counter_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
+        self._inflight_lock = threading.Lock()
+        self._inflight_requests: dict[str, float] = {}
         self._seq = 0
         self._step = 0
 
@@ -104,6 +107,32 @@ class Worker:
         """Record the agent's intended process exit code for atexit RUN_END emission (REQ-1.8)."""
         with self._lifecycle_lock:
             self._exit_status = int(code)
+
+    def track_inflight_start(
+        self,
+        correlation_id: str,
+        started_monotonic: float | None = None,
+    ) -> None:
+        """Record an outbound request entering flight for hang diagnostics (SRS 3.2.2)."""
+        ts = time.perf_counter() if started_monotonic is None else float(started_monotonic)
+        with self._inflight_lock:
+            self._inflight_requests[str(correlation_id)] = ts
+
+    def track_inflight_end(self, correlation_id: str) -> None:
+        """Remove an outbound request from the in-flight table on completion or error (SRS 3.2.2)."""
+        with self._inflight_lock:
+            self._inflight_requests.pop(str(correlation_id), None)
+
+    def get_inflight_stats(self, now: float | None = None) -> tuple[int, int | None]:
+        """Return (inflight_requests, oldest_inflight_ms) snapshot (SRS 3.2.2)."""
+        current = time.perf_counter() if now is None else float(now)
+        with self._inflight_lock:
+            count = len(self._inflight_requests)
+            if count == 0:
+                return 0, None
+            oldest_start = min(self._inflight_requests.values())
+        oldest_ms = max(0, int((current - oldest_start) * 1000))
+        return count, oldest_ms
 
     def next_seq(self) -> int:
         """Return the next thread-safe monotonic sequence number (1, 2, ...)."""
@@ -176,10 +205,15 @@ class Worker:
     @safe_telemetry
     def emit_heartbeat(self) -> dict[str, Any] | None:
         """Build and enqueue a HEARTBEAT lifecycle message with current queue telemetry."""
-        payload = {
+        payload: dict[str, Any] = {
             "dropped_count": self.sender.dropped_count,
             "queue_depth": self.sender.queue_depth,
         }
+        if self.protocol_version != "1.0":
+            # SRS 3.2.2: expose in-flight outbound count and oldest age on v1.1 HEARTBEAT without extra stored events (REQ-3.4).
+            inflight_count, oldest_ms = self.get_inflight_stats()
+            payload["inflight_requests"] = inflight_count
+            payload["oldest_inflight_ms"] = oldest_ms
         envelope = self.build_envelope("HEARTBEAT", payload, step_id="step-0")
         self.sender.enqueue(envelope)
         return envelope

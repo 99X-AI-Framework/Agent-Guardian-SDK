@@ -1,7 +1,8 @@
-"""Idempotent sync and async HTTPX Client.send interception hook."""
+"""Idempotent sync and async HTTPX Client.send interception hook (REQ-2.1, REQ-2.5, REQ-2.6, REQ-7.1, REQ-8.5, SRS 3.2.2)."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import functools
 import threading
@@ -29,6 +30,74 @@ _ACTIVE_WORKER: Any = None
 _FALLBACK_LOCK = threading.Lock()
 _FALLBACK_SEQ = 0
 _FALLBACK_STEP = 0
+
+_IDEMPOTENCY_HEADER_NAMES = frozenset({"idempotency-key", "x-idempotency-key"})
+
+
+@dataclass(frozen=True, slots=True)
+class InflightRequest:
+    """In-memory outbound request record kept while an HTTPX call is in flight (SRS 3.2.2, REQ-3.4)."""
+
+    correlation_id: str
+    started_monotonic: float
+    method: str = ""
+    host: str = ""
+    path: str = ""
+
+
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_REQUESTS: dict[str, InflightRequest] = {}
+
+
+def get_inflight_requests() -> list[InflightRequest]:
+    """Return a thread-safe snapshot of currently in-flight outbound HTTPX requests (SRS 3.2.2)."""
+    with _INFLIGHT_LOCK:
+        return list(_INFLIGHT_REQUESTS.values())
+
+
+def get_inflight_stats(now: float | None = None) -> tuple[int, int | None]:
+    """Return (inflight_requests, oldest_inflight_ms) across currently in-flight HTTPX calls (SRS 3.2.2)."""
+    current = time.perf_counter() if now is None else float(now)
+    with _INFLIGHT_LOCK:
+        count = len(_INFLIGHT_REQUESTS)
+        if count == 0:
+            return 0, None
+        oldest_start = min(rec.started_monotonic for rec in _INFLIGHT_REQUESTS.values())
+    oldest_ms = max(0, int((current - oldest_start) * 1000))
+    return count, oldest_ms
+
+
+def _record_inflight_start(
+    worker: Any,
+    correlation_id: str,
+    started_monotonic: float,
+    request: Any,
+) -> None:
+    method, host, path = _extract_request_details(request)
+    record = InflightRequest(
+        correlation_id=correlation_id,
+        started_monotonic=started_monotonic,
+        method=method,
+        host=host,
+        path=path,
+    )
+    with _INFLIGHT_LOCK:
+        _INFLIGHT_REQUESTS[correlation_id] = record
+    if worker is not None and hasattr(worker, "track_inflight_start") and callable(worker.track_inflight_start):
+        worker.track_inflight_start(correlation_id, started_monotonic)
+
+
+def _record_inflight_end(worker: Any, correlation_id: str) -> None:
+    try:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT_REQUESTS.pop(correlation_id, None)
+    except Exception as exc:
+        log_telemetry_warning("Failed to clear httpx in-flight record", exc)
+    try:
+        if worker is not None and hasattr(worker, "track_inflight_end") and callable(worker.track_inflight_end):
+            worker.track_inflight_end(correlation_id)
+    except Exception as exc:
+        log_telemetry_warning("Failed to clear worker in-flight record", exc)
 
 
 def infer_provider(host: str | None) -> str:
@@ -88,9 +157,74 @@ def _allocate_step_id(worker: Any, parent_step_id: str | None, is_transport_deta
     return _fallback_next_step_id()
 
 
+def _has_idempotency_key(request: Any) -> bool:
+    """Check whether request headers contain an idempotency key without storing its value (REQ-2.1, REQ-4.2)."""
+    try:
+        headers = getattr(request, "headers", None)
+        if headers is not None and hasattr(headers, "items"):
+            for k, v in headers.items():
+                if str(k).strip().lower() in _IDEMPOTENCY_HEADER_NAMES and str(v or "").strip():
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _extract_response_metadata(response: Any) -> tuple[int | None, str | None]:
+    """Extract (http_status, retry_after) without reading or consuming response body streams (REQ-2.1, REQ-7.1)."""
+    http_status: int | None = None
+    retry_after: str | None = None
+    if response is None:
+        return None, None
+
+    try:
+        code = getattr(response, "status_code", None)
+        if isinstance(code, int) and not isinstance(code, bool) and 100 <= code <= 599:
+            http_status = code
+    except Exception:
+        http_status = None
+
+    try:
+        headers = getattr(response, "headers", None)
+        if headers is not None and hasattr(headers, "items"):
+            for k, v in headers.items():
+                if str(k).strip().lower() == "retry-after":
+                    stripped = str(v or "").strip()
+                    if stripped:
+                        retry_after = stripped
+                        break
+    except Exception:
+        retry_after = None
+
+    return http_status, retry_after
+
+
+def _classify_httpx_exception(exc: BaseException, mod: Any) -> str:
+    """Classify HTTPX transport failures for recovery/circuit-breaker rules (REQ-2.1, REQ-8.5)."""
+    timeout_cls = getattr(mod, "TimeoutException", None)
+    if timeout_cls is not None and isinstance(exc, timeout_cls):
+        return "TIMEOUT"
+    connect_cls = getattr(mod, "ConnectError", None)
+    if connect_cls is not None and isinstance(exc, connect_cls):
+        return "CONNECT"
+    transport_cls = getattr(mod, "TransportError", None)
+    if transport_cls is not None and isinstance(exc, transport_cls):
+        return "TRANSPORT"
+    return type(exc).__name__ or "HTTPError"
+
+
+def _worker_protocol_version(worker: Any) -> str:
+    """Return '1.1' when worker selects v1.1, defaulting to '1.0' so v1.0 output stays unchanged."""
+    ver = getattr(worker, "protocol_version", None)
+    if isinstance(ver, str) and ver in {"1.0", "1.1"}:
+        return ver
+    return "1.0"
+
+
 def _build_and_dispatch(
     worker: Any,
     *,
+    protocol_version: str,
     payload: dict[str, Any],
     step_id: str,
     correlation_id: str,
@@ -115,7 +249,7 @@ def _build_and_dispatch(
             else _fallback_next_seq()
         )
         envelope = {
-            "protocol_version": "1.0",
+            "protocol_version": protocol_version,
             "message_id": str(uuid.uuid4()),
             "run_id": str(run_id),
             "step_id": step_id,
@@ -144,15 +278,22 @@ def _emit_httpx_telemetry(
     duration_ms: int,
     parent_corr_id: str | None,
     parent_step_id: str | None,
+    *,
+    correlation_id: str | None = None,
+    http_status: int | None = None,
+    error_class: str | None = None,
+    retry_after: str | None = None,
+    worker: Any = None,
 ) -> None:
-    worker = _ACTIVE_WORKER
-    if worker is None:
+    target_worker = _ACTIVE_WORKER if worker is None else worker
+    if target_worker is None:
         return
 
+    proto_ver = _worker_protocol_version(target_worker)
     method, host, path = _extract_request_details(request)
     is_transport_detail = parent_corr_id is not None
-    step_id = _allocate_step_id(worker, parent_step_id, is_transport_detail)
-    correlation_id = str(uuid.uuid4())
+    step_id = _allocate_step_id(target_worker, parent_step_id, is_transport_detail)
+    resolved_corr_id = correlation_id if correlation_id else str(uuid.uuid4())
 
     payload: dict[str, Any] = {
         "tool_name": None,
@@ -167,12 +308,20 @@ def _emit_httpx_telemetry(
         "duration_ms": max(0, int(duration_ms)),
         "is_transport_detail": is_transport_detail,
     }
+    if proto_ver != "1.0":
+        # REQ-2.1, REQ-7.1, REQ-8.5: enrich v1.1 HTTPX LLM_CALL without altering v1.0 output.
+        payload["transport"] = "httpx"
+        payload["http_status"] = http_status
+        payload["error_class"] = error_class
+        payload["retry_after"] = retry_after
+        payload["idempotency_key_present"] = _has_idempotency_key(request)
 
     _build_and_dispatch(
-        worker,
+        target_worker,
+        protocol_version=proto_ver,
         payload=payload,
         step_id=step_id,
-        correlation_id=correlation_id,
+        correlation_id=resolved_corr_id,
         parent_correlation_id=parent_corr_id if is_transport_detail else None,
     )
 
@@ -191,10 +340,13 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
 
     @functools.wraps(orig_sync_send)
     def patched_sync_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+        worker = _ACTIVE_WORKER
+        correlation_id = str(uuid.uuid4())
         try:
             parent_corr_id = current_correlation_id.get()
             parent_step_id = current_step_id.get()
             start_time = time.perf_counter()
+            _record_inflight_start(worker, correlation_id, start_time, request)
         except Exception as exc:
             log_telemetry_warning("Failed to initialize httpx sync telemetry", exc)
             parent_corr_id = None
@@ -202,27 +354,62 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
             start_time = 0.0
 
         status = "ERROR"
+        http_status: int | None = None
+        error_class: str | None = None
+        retry_after: str | None = None
         try:
+            # REQ-2.5: forward request, args, and kwargs unchanged; return exact response object.
             response = orig_sync_send(self, request, *args, **kwargs)
             try:
                 status_code = getattr(response, "status_code", 200)
-                status = "ERROR" if isinstance(status_code, int) and status_code >= 400 else "SUCCESS"
+                is_int_code = isinstance(status_code, int) and not isinstance(status_code, bool)
+                status = "ERROR" if (is_int_code and status_code >= 400) else "SUCCESS"
             except Exception:
                 status = "SUCCESS"
+            http_status, retry_after = _extract_response_metadata(response)
             return response
+        except Exception as exc:
+            status = "ERROR"
+            try:
+                error_class = _classify_httpx_exception(exc, mod)
+                err_resp = getattr(exc, "response", None)
+                if err_resp is not None:
+                    http_status, retry_after = _extract_response_metadata(err_resp)
+            except Exception as inner_exc:
+                log_telemetry_warning("Failed to classify httpx sync exception", inner_exc)
+            raise
+        except BaseException as exc:
+            status = "ERROR"
+            error_class = type(exc).__name__ or "BaseException"
+            raise
         finally:
+            _record_inflight_end(worker, correlation_id)
             try:
                 duration_ms = int((time.perf_counter() - start_time) * 1000) if start_time else 0
-                _emit_httpx_telemetry(request, status, duration_ms, parent_corr_id, parent_step_id)
+                _emit_httpx_telemetry(
+                    request,
+                    status,
+                    duration_ms,
+                    parent_corr_id,
+                    parent_step_id,
+                    correlation_id=correlation_id,
+                    http_status=http_status,
+                    error_class=error_class,
+                    retry_after=retry_after,
+                    worker=worker,
+                )
             except Exception as exc:
                 log_telemetry_warning("Failed to finalize httpx sync telemetry", exc)
 
     @functools.wraps(orig_async_send)
     async def patched_async_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+        worker = _ACTIVE_WORKER
+        correlation_id = str(uuid.uuid4())
         try:
             parent_corr_id = current_correlation_id.get()
             parent_step_id = current_step_id.get()
             start_time = time.perf_counter()
+            _record_inflight_start(worker, correlation_id, start_time, request)
         except Exception as exc:
             log_telemetry_warning("Failed to initialize httpx async telemetry", exc)
             parent_corr_id = None
@@ -230,18 +417,50 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
             start_time = 0.0
 
         status = "ERROR"
+        http_status: int | None = None
+        error_class: str | None = None
+        retry_after: str | None = None
         try:
+            # REQ-2.5, REQ-2.6: await original async send without blocking event loop or mutating payload.
             response = await orig_async_send(self, request, *args, **kwargs)
             try:
                 status_code = getattr(response, "status_code", 200)
-                status = "ERROR" if isinstance(status_code, int) and status_code >= 400 else "SUCCESS"
+                is_int_code = isinstance(status_code, int) and not isinstance(status_code, bool)
+                status = "ERROR" if (is_int_code and status_code >= 400) else "SUCCESS"
             except Exception:
                 status = "SUCCESS"
+            http_status, retry_after = _extract_response_metadata(response)
             return response
+        except Exception as exc:
+            status = "ERROR"
+            try:
+                error_class = _classify_httpx_exception(exc, mod)
+                err_resp = getattr(exc, "response", None)
+                if err_resp is not None:
+                    http_status, retry_after = _extract_response_metadata(err_resp)
+            except Exception as inner_exc:
+                log_telemetry_warning("Failed to classify httpx async exception", inner_exc)
+            raise
+        except BaseException as exc:
+            status = "ERROR"
+            error_class = type(exc).__name__ or "BaseException"
+            raise
         finally:
+            _record_inflight_end(worker, correlation_id)
             try:
                 duration_ms = int((time.perf_counter() - start_time) * 1000) if start_time else 0
-                _emit_httpx_telemetry(request, status, duration_ms, parent_corr_id, parent_step_id)
+                _emit_httpx_telemetry(
+                    request,
+                    status,
+                    duration_ms,
+                    parent_corr_id,
+                    parent_step_id,
+                    correlation_id=correlation_id,
+                    http_status=http_status,
+                    error_class=error_class,
+                    retry_after=retry_after,
+                    worker=worker,
+                )
             except Exception as exc:
                 log_telemetry_warning("Failed to finalize httpx async telemetry", exc)
 
@@ -357,7 +576,7 @@ def install_httpx_hook_bool(worker: Any = None) -> bool:
 
 
 def uninstall_httpx_hook() -> None:
-    """Restore original Client.send and AsyncClient.send methods."""
+    """Restore original Client.send and AsyncClient.send methods and clear in-flight table."""
     global _IS_PATCHED, _ACTIVE_WORKER
 
     with _PATCH_LOCK:
@@ -370,3 +589,6 @@ def uninstall_httpx_hook() -> None:
                 pass
         _IS_PATCHED = False
         _ACTIVE_WORKER = None
+
+    with _INFLIGHT_LOCK:
+        _INFLIGHT_REQUESTS.clear()
