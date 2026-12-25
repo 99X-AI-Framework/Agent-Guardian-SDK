@@ -136,3 +136,37 @@ python -m agent_guardian.supervisor.main --port 0 --db PATH
 Using port `0` is a refinement over a pre-picked port: it eliminates the TOCTOU port race. Once listening, standard output prints only `GUARDIAN_READY port=<port>`; all logs go to standard error. The Supervisor exits one second after `RUN_END`.
 
 The five Python APIs are `init_db(path)`, `normalize(raw)`, `detect(event, window)`, `insert_event(conn, event)`, and `update_run(conn, msg)`. `insert_event` explicitly accepts `conn`, refining the Demo Guide's one-argument sketch. An `EXACT_LOOP` flag is emitted for the third consecutive identical tool execution. Key- and regular-expression-based redaction replaces sensitive values with `[REDACTED]`.
+
+
+## 7. Additive Protocol Version 1.1 (M1 Data-Plane Extension — SRS 2.5, REQ-5.2, REQ-5.5, REQ-10.5)
+
+Protocol version `"1.1"` is an additive, versioned extension to the frozen `"1.0"` contract (`contract/worker_message.v1_1.schema.json`). All `"1.0"` messages and validation rules remain byte-for-byte unchanged. `validate_worker_message(d)` dispatches strictly on `protocol_version` (`"1.0"` vs `"1.1"`) and rejects unknown protocol versions.
+
+### 7.1 Envelope and Version Selection
+
+- Every `"1.1"` worker message uses the **exact same ten required envelope fields** as `"1.0"`, with `protocol_version` set to `"1.1"` and no additional envelope fields permitted.
+- The worker selects its protocol version from `GUARDIAN_PROTOCOL_VERSION` (defaulting to `"1.0"` until the Supervisor negotiates `"1.1"` during the Stage 9 `REQ-5.5` handshake).
+
+### 7.2 Version 1.1 Event Types
+
+| Event type | Owner | Stage | Purpose |
+| --- | --- | --- | --- |
+| `RUN_START` | M1 | Done | Run start lifecycle marker (`{}`). |
+| `RUN_END` | M1 | 1E / 4 | Run end lifecycle marker: optional `exit_status` (`integer`) and optional `unsupported_transports` (`string[]`). |
+| `HEARTBEAT` | M1 | Done / 6 | Queue health (`dropped_count`, `queue_depth`) plus optional `inflight_requests` (`integer >= 0`) and `oldest_inflight_ms` (`integer >= 0` or `null`). |
+| `BOOTSTRAP_STATUS` | M1 | 3 / 4 / 12 | Hook activation report (`hooks`), declared `supervision_level` (`0..3`), optional `coverage` (`"FULL"` \| `"REDUCED"` \| `"UNAVAILABLE"`), optional `checkpointer_detected` (`boolean`), and optional `unsupported_transports` (`string[]`). |
+| `LLM_CALL` | M1 | 5 / 6 / 7 | Protocol (`httpx`, `requests`) and provider SDK (`sdk:<name>`) interception with canonical ownership and enriched transport/error metadata. |
+| `TOOL_START` | M1 | 8 / 10 | Pre-execution tool boundary telemetry (`operation_id`, `tool_name`, `provider`, `arguments`, optional `started_at`, `idempotency_key`, `is_transport_detail`). |
+| `TOOL_EXECUTION` | M1 | Done / 8 | Post-execution tool telemetry extended with optional `operation_id` and `idempotency_key` (`string` or `null`). |
+| `NODE_TRANSITION` | M1 | 8 / 12 | LangGraph graph/node execution transitions (`graph_run_id`, `node_name`, `phase` in `"enter"` \| `"exit"` \| `"graph_end"`, `state_hash`, `duration_ms`, `status`, optional `thread_id`, `checkpoint_id`). |
+| `DIRECTIVE_REQUEST` *(Reserved)* | M3 / M4 | 9 | Reserved event name (`TODO(M3/M4)`): worker request for a recovery or tool-gate directive. |
+| `DIRECTIVE` *(Reserved)* | M3 / M4 | 9 | Reserved message type (`TODO(M3/M4)`): Supervisor directive reply over bidirectional IPC. |
+
+### 7.3 Enriched `LLM_CALL` and `TOOL_EXECUTION` Payloads in v1.1
+
+- **`LLM_CALL` (v1.1):** Retains the seven required v1.0 keys (`tool_name: null`, `provider`, `arguments`, `output_sample`, `status`, `duration_ms`, `is_transport_detail`) and extends:
+  - `provider`: `"openrouter"`, `"openai"`, `"local"`, `"httpx"`, `"requests"`, or `"sdk:<name>"` (matching `^sdk:[A-Za-z0-9_.-]+$`).
+  - `output_sample`: string up to `4096` characters (may be non-empty when captured by an SDK hook, bounded by Stage 1B `max_output_chars`).
+  - `arguments`: JSON object; requires string `method`, `host`, and `path` for HTTP transports (`httpx` / `requests`), and accepts SDK request metadata objects when `transport == "sdk"` or `provider` starts with `"sdk:"`.
+  - Optional v1.1 fields: `transport` (`"httpx"` \| `"requests"` \| `"sdk"`), `http_status` (`integer 100..599` or `null`), `error_class` (`string` or `null`), `retry_after` (`string` or `null`), `idempotency_key_present` (`boolean`), `model` (`string` or `null`), `canonical_owner` (`boolean`), and `token_usage` (`object` or `null`).
+- **`TOOL_EXECUTION` (v1.1):** Retains all seven required v1.0 keys and adds optional `operation_id` (`string` or `null`) and `idempotency_key` (`string` or `null`).

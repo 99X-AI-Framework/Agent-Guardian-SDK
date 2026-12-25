@@ -1,0 +1,17 @@
+{
+  "protocol_version": "1.1",
+  "message_id": "10101010-1111-4111-8111-111111111108",
+  "run_id": "run-v11-demo-001",
+  "step_id": "step-0",
+  "correlation_id": "20202020-2222-4222-8222-222222222208",
+  "parent_correlation_id": null,
+  "seq": 8,
+  "event_type": "HEARTBEAT",
+  "timestamp": "2026-12-25T10:00:05Z",
+  "payload": {
+    "dropped_count": 0,
+    "queue_depth": 1,
+    "inflight_requests": 1,
+    "oldest_inflight_ms": 340
+  }
+}

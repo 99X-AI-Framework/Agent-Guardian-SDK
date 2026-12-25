@@ -15,9 +15,23 @@ from agent_guardian.bootstrap.sender import (
     Sender,
     parse_connect_timeout,
 )
+from agent_guardian.contract import DEFAULT_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS
 
 
-LIFECYCLE_EVENTS = {"RUN_START", "RUN_END", "HEARTBEAT"}
+LIFECYCLE_EVENTS = {"RUN_START", "RUN_END", "HEARTBEAT", "BOOTSTRAP_STATUS"}
+
+
+def resolve_protocol_version(raw_version: str | None) -> str:
+    """Resolve worker protocol version from arg/env, defaulting to '1.0' (REQ-5.5, REQ-10.5)."""
+    if raw_version is None or not str(raw_version).strip():
+        return DEFAULT_PROTOCOL_VERSION
+    candidate = str(raw_version).strip()
+    if candidate in SUPPORTED_PROTOCOL_VERSIONS:
+        return candidate
+    log_telemetry_warning(
+        f"Unsupported GUARDIAN_PROTOCOL_VERSION {candidate!r}; falling back to {DEFAULT_PROTOCOL_VERSION!r}"
+    )
+    return DEFAULT_PROTOCOL_VERSION
 
 
 class Worker:
@@ -30,6 +44,7 @@ class Worker:
         *,
         heartbeat_interval: float = 5.0,
         connect_timeout: float | str | None = None,
+        protocol_version: str | None = None,
         sender: Sender | None = None,
     ) -> None:
         resolved_port = port if port is not None else os.environ.get("GUARDIAN_PORT")
@@ -44,9 +59,16 @@ class Worker:
             if connect_timeout is not None
             else os.environ.get("GUARDIAN_CONNECT_TIMEOUT_SEC")
         )
+        # REQ-5.5, REQ-10.5: select version from GUARDIAN_PROTOCOL_VERSION (default '1.0' until Stage 9 negotiation).
+        raw_protocol_version = (
+            protocol_version
+            if protocol_version is not None
+            else os.environ.get("GUARDIAN_PROTOCOL_VERSION")
+        )
         self.port = int(resolved_port)
         self.run_id = str(resolved_run_id)
         self.heartbeat_interval = float(heartbeat_interval)
+        self.protocol_version = resolve_protocol_version(raw_protocol_version)
         self.connect_timeout = parse_connect_timeout(
             raw_connect_timeout,
             default=DEFAULT_CONNECT_TIMEOUT_SEC,
@@ -105,7 +127,7 @@ class Worker:
         timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
         return {
-            "protocol_version": "1.0",
+            "protocol_version": self.protocol_version,
             "message_id": str(uuid.uuid4()),
             "run_id": self.run_id,
             "step_id": resolved_step_id,

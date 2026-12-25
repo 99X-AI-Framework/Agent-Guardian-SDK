@@ -1,0 +1,31 @@
+{
+  "protocol_version": "1.1",
+  "message_id": "10101010-1111-4111-8111-111111111105",
+  "run_id": "run-v11-demo-001",
+  "step_id": "step-2",
+  "correlation_id": "20202020-2222-4222-8222-222222222205",
+  "parent_correlation_id": null,
+  "seq": 5,
+  "event_type": "LLM_CALL",
+  "timestamp": "2026-12-25T10:00:02Z",
+  "payload": {
+    "tool_name": null,
+    "provider": "requests",
+    "transport": "requests",
+    "model": null,
+    "canonical_owner": true,
+    "http_status": 429,
+    "error_class": "HTTPError",
+    "retry_after": "2",
+    "idempotency_key_present": true,
+    "arguments": {
+      "method": "POST",
+      "host": "api.openai.com",
+      "path": "/v1/chat/completions"
+    },
+    "output_sample": "",
+    "status": "ERROR",
+    "duration_ms": 95,
+    "is_transport_detail": false
+  }
+}

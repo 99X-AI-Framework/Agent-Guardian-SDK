@@ -1,0 +1,40 @@
+{
+  "protocol_version": "1.1",
+  "message_id": "10101010-1111-4111-8111-111111111102",
+  "run_id": "run-v11-demo-001",
+  "step_id": "step-0",
+  "correlation_id": "20202020-2222-4222-8222-222222222202",
+  "parent_correlation_id": null,
+  "seq": 2,
+  "event_type": "BOOTSTRAP_STATUS",
+  "timestamp": "2026-12-25T10:00:00.050Z",
+  "payload": {
+    "supervision_level": 2,
+    "coverage": "FULL",
+    "checkpointer_detected": false,
+    "unsupported_transports": [],
+    "hooks": [
+      {
+        "hook_name": "httpx",
+        "library": "httpx",
+        "detected_version": "0.28.1",
+        "state": "ACTIVE",
+        "reason": null
+      },
+      {
+        "hook_name": "requests",
+        "library": "requests",
+        "detected_version": null,
+        "state": "SKIPPED_NOT_INSTALLED",
+        "reason": "requests not installed in agent environment"
+      },
+      {
+        "hook_name": "langgraph",
+        "library": "langgraph",
+        "detected_version": "1.3.3",
+        "state": "ACTIVE",
+        "reason": null
+      }
+    ]
+  }
+}

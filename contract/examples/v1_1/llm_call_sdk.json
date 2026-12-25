@@ -1,0 +1,32 @@
+{
+  "protocol_version": "1.1",
+  "message_id": "10101010-1111-4111-8111-111111111104",
+  "run_id": "run-v11-demo-001",
+  "step_id": "step-1",
+  "correlation_id": "20202020-2222-4222-8222-222222222204",
+  "parent_correlation_id": "20202020-2222-4222-8222-222222222203",
+  "seq": 4,
+  "event_type": "LLM_CALL",
+  "timestamp": "2026-12-25T10:00:01.200Z",
+  "payload": {
+    "tool_name": null,
+    "provider": "sdk:openai",
+    "transport": "sdk",
+    "model": "gpt-4o-mini",
+    "canonical_owner": true,
+    "http_status": 200,
+    "error_class": null,
+    "retry_after": null,
+    "idempotency_key_present": false,
+    "token_usage": {"prompt_tokens": 48, "completion_tokens": 22, "total_tokens": 70},
+    "arguments": {
+      "endpoint": "chat.completions.create",
+      "messages_count": 2,
+      "temperature": 0.0
+    },
+    "output_sample": "Calling search_database for 'agent guardian'",
+    "status": "SUCCESS",
+    "duration_ms": 140,
+    "is_transport_detail": false
+  }
+}
