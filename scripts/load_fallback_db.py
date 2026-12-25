@@ -24,6 +24,15 @@ from agent_guardian.supervisor.db.database import init_db
 
 DEFAULT_SRC = REPO_ROOT / "data" / "fallback_demo.db"
 
+RUN_COLUMNS = (
+    "run_id",
+    "started_at",
+    "ended_at",
+    "last_heartbeat_at",
+    "dropped_count",
+    "exit_status",
+)
+
 EVENT_COLUMNS = (
     "protocol_version",
     "message_id",
@@ -72,6 +81,13 @@ def load_fallback_db(target_db: Path, backup_db: Path) -> tuple[int, int]:
         conn.execute("ATTACH DATABASE ? AS fb", (str(backup),))
         attached = True
 
+        # INTEGRATION(M1->M2): copy common runs columns so older 5-column fallback snapshots restore cleanly (REQ-4.4).
+        fb_run_cols = {
+            row[1] for row in conn.execute("PRAGMA fb.table_info(runs)").fetchall()
+        }
+        run_columns_to_copy = [col for col in RUN_COLUMNS if col in fb_run_cols]
+        run_col_list = ", ".join(run_columns_to_copy)
+
         fb_event_cols = {
             row[1] for row in conn.execute("PRAGMA fb.table_info(events)").fetchall()
         }
@@ -84,7 +100,9 @@ def load_fallback_db(target_db: Path, backup_db: Path) -> tuple[int, int]:
         try:
             conn.execute("DELETE FROM events")
             conn.execute("DELETE FROM runs")
-            conn.execute("INSERT INTO runs SELECT * FROM fb.runs")
+            conn.execute(
+                f"INSERT INTO runs ({run_col_list}) SELECT {run_col_list} FROM fb.runs"
+            )
             conn.execute(
                 f"INSERT INTO events ({col_list}) SELECT {col_list} FROM fb.events ORDER BY row_id ASC"
             )

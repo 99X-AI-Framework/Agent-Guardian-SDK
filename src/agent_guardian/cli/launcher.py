@@ -6,10 +6,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
-from typing import Callable, Sequence
+import time
+from typing import Any, Callable, Sequence
 import uuid
 
 from agent_guardian.bootstrap.hooks.langchain_callbacks import DEFAULT_MAX_OUTPUT_CHARS
@@ -17,6 +19,52 @@ from agent_guardian.bootstrap.sender import DEFAULT_CONNECT_TIMEOUT_SEC
 
 
 READY_PATTERN = re.compile(r"GUARDIAN_READY\s+port=(\d+)")
+_WINDOWS_CTRL_C_EXIT_CODES = frozenset({0xC000013A, -1073741510})
+
+
+class _SignalTermination(BaseException):
+    """Internal signal exception used to unwind launch_agent cleanly on SIGTERM (REQ-1.8)."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"terminated by signal {signum}")
+        self.signum = int(signum)
+
+
+def _terminate_agent_process(
+    proc: subprocess.Popen[Any] | None,
+    grace_timeout: float = 5.0,
+) -> tuple[int | None, bool]:
+    """Forward termination to the child agent, wait bounded time, then kill (REQ-1.8).
+
+    Returns (returncode, forced_by_launcher).
+    """
+    if proc is None:
+        return None, False
+    existing_rc = proc.poll()
+    if existing_rc is not None:
+        return int(existing_rc), False
+
+    bounded_wait = max(0.05, float(grace_timeout))
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+
+    try:
+        rc = proc.wait(timeout=bounded_wait)
+        return int(rc), True
+    except subprocess.TimeoutExpired:
+        pass
+
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        rc = proc.wait(timeout=1.0)
+        return int(rc), True
+    except subprocess.TimeoutExpired:
+        return proc.poll(), True
 
 
 def resolve_db_path(db_path: str | Path | None = None) -> Path:
@@ -205,6 +253,7 @@ def launch_agent(
     db_path: str | Path | None = None,
     connect_timeout: float = 5.0,
     max_output_chars: int | None = None,
+    terminate_timeout: float = 5.0,
     run_id: str | None = None,
     supervisor_spawner: Callable[[Path], subprocess.Popen[str]] | None = None,
 ) -> int:
@@ -215,8 +264,24 @@ def launch_agent(
 
     spawner = supervisor_spawner or _spawn_supervisor_default
     supervisor_proc: subprocess.Popen[str] | None = None
+    agent_proc: subprocess.Popen[Any] | None = None
+    interrupted = False
     port: int | None = None
     failure_cause: str | None = None
+
+    previous_sigterm: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        try:
+            previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+            def _handle_sigterm(signum: int, _frame: Any) -> None:
+                raise _SignalTermination(signum)
+
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+        except (ValueError, OSError):
+            installed_sigterm = False
 
     try:
         try:
@@ -250,7 +315,40 @@ def launch_agent(
                 max_output_chars=max_output_chars,
             )
 
-        completed = subprocess.run(resolved_cmd, env=agent_env)
-        return int(completed.returncode)
+        # REQ-1.8: use Popen + poll/sleep slices so Ctrl+C (Windows sigint_event & POSIX EINTR)
+        # and SIGTERM wake immediately and cleanly terminate child and Supervisor.
+        agent_proc = subprocess.Popen(resolved_cmd, env=agent_env)
+        while True:
+            rc = agent_proc.poll()
+            if rc is not None:
+                return int(rc)
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        interrupted = True
+        child_rc, forced = _terminate_agent_process(agent_proc, grace_timeout=terminate_timeout)
+        if os.name == "nt":
+            if not forced and child_rc is not None and child_rc not in _WINDOWS_CTRL_C_EXIT_CODES:
+                return int(child_rc)
+            return 130
+        if child_rc is not None and child_rc >= 0:
+            return int(child_rc)
+        return 130
+    except _SignalTermination as sig_exc:
+        interrupted = True
+        child_rc, forced = _terminate_agent_process(agent_proc, grace_timeout=terminate_timeout)
+        if os.name == "nt":
+            if not forced and child_rc is not None:
+                return int(child_rc)
+            return 128 + sig_exc.signum
+        if child_rc is not None and child_rc >= 0:
+            return int(child_rc)
+        return 128 + sig_exc.signum
     finally:
-        _cleanup_supervisor(supervisor_proc)
+        if installed_sigterm:
+            try:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            except (ValueError, OSError):
+                pass
+        if agent_proc is not None and agent_proc.poll() is None:
+            _terminate_agent_process(agent_proc, grace_timeout=1.0)
+        _cleanup_supervisor(supervisor_proc, graceful_timeout=0.25 if interrupted else 5.0)

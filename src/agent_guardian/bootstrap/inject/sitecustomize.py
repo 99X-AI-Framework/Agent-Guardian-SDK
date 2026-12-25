@@ -1,16 +1,30 @@
-"""Zero-code startup injection hook loaded automatically by Python via PYTHONPATH."""
+"""Zero-code startup injection hook loaded automatically by Python via PYTHONPATH.
+
+Limitation (REQ-1.8): os._exit() terminates the OS process immediately without invoking
+Python atexit handlers, so RUN_END cannot be emitted when an agent invokes os._exit().
+"""
 
 from __future__ import annotations
 
+import builtins
+import functools
 import importlib.machinery
 import importlib.util
+import opcode
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 
 
 _ACTIVE_WORKER: Any = None
+_EXIT_HOOKS_INSTALLED = False
+_RETURN_OPCODES = frozenset(
+    code
+    for code in (opcode.opmap.get("RETURN_VALUE"), opcode.opmap.get("RETURN_CONST"))
+    if code is not None
+)
 
 
 def _log_bootstrap_warning(message: str, exc: BaseException | None = None) -> None:
@@ -27,6 +41,88 @@ def _log_bootstrap_warning(message: str, exc: BaseException | None = None) -> No
         print(f"[Agent Guardian Warning] {detail}", file=sys.stderr, flush=True)
     except Exception:
         pass
+
+
+def _normalize_exit_code(code: Any) -> int:
+    """Normalize sys.exit / SystemExit code per CPython rules: None -> 0, int -> int, non-int -> 1."""
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return int(code)
+    return 1
+
+
+def _install_exit_status_hooks(worker: Any) -> None:
+    """REQ-1.8: Record intended agent exit code from sys.exit, SystemExit, and uncaught exceptions.
+
+    Never alters the actual exit behaviour or exception traceback of the agent.
+    Note: os._exit() bypasses Python shutdown/atexit and cannot be intercepted in-process.
+    """
+    global _EXIT_HOOKS_INSTALLED
+    if _EXIT_HOOKS_INSTALLED or worker is None:
+        return
+
+    orig_system_exit = builtins.SystemExit
+    orig_sys_exit = sys.exit
+    orig_excepthook = sys.excepthook
+    worker_shutdown_code = getattr(getattr(worker, "shutdown", None), "__code__", None)
+
+    def _arm_exit_tracking(raw_code: Any) -> None:
+        try:
+            if threading.current_thread() is not threading.main_thread():
+                return
+            worker.record_exit_status(_normalize_exit_code(raw_code))
+            if sys.gettrace() is None:
+
+                def _root_trace(frame: Any, event: str, arg: Any) -> Any:
+                    try:
+                        if worker_shutdown_code is not None and frame.f_code is worker_shutdown_code:
+                            return None
+                        if event == "exception" and isinstance(arg[1], orig_system_exit):
+                            worker.record_exit_status(_normalize_exit_code(arg[1].code))
+                        elif event == "return" and frame.f_code.co_code[frame.f_lasti] in _RETURN_OPCODES:
+                            # Caught SystemExit followed by normal main-module return -> exit status 0.
+                            worker.record_exit_status(0)
+                    except Exception:
+                        pass
+                    return _root_trace
+
+                root_frame = sys._getframe(1)
+                while root_frame.f_back is not None:
+                    root_frame = root_frame.f_back
+                root_frame.f_trace = _root_trace
+                sys.settrace(lambda *_: None)
+        except Exception:
+            pass
+
+    class _TrackedSystemExit(orig_system_exit):  # type: ignore[misc, valid-type]
+        def __init__(self, *args: Any) -> None:
+            super().__init__(*args)
+            _arm_exit_tracking(self.code)
+
+    _TrackedSystemExit.__name__ = "SystemExit"
+    _TrackedSystemExit.__qualname__ = "SystemExit"
+
+    @functools.wraps(orig_sys_exit)
+    def _wrapped_sys_exit(*args: Any) -> Any:
+        code_arg = args[0] if args else None
+        _arm_exit_tracking(code_arg)
+        return orig_sys_exit(*args)
+
+    def _chained_excepthook(exc_type: Any, exc_value: Any, exc_tb: Any) -> Any:
+        try:
+            if isinstance(exc_type, type) and issubclass(exc_type, orig_system_exit):
+                worker.record_exit_status(_normalize_exit_code(getattr(exc_value, "code", 1)))
+            else:
+                worker.record_exit_status(1)
+        except Exception:
+            pass
+        return orig_excepthook(exc_type, exc_value, exc_tb)
+
+    builtins.SystemExit = _TrackedSystemExit  # type: ignore[assignment]
+    sys.exit = _wrapped_sys_exit  # type: ignore[assignment]
+    sys.excepthook = _chained_excepthook
+    _EXIT_HOOKS_INSTALLED = True
 
 
 def _bootstrap() -> None:
@@ -88,6 +184,7 @@ def _bootstrap() -> None:
             connect_timeout=connect_timeout,
         )
         worker.start()
+        _install_exit_status_hooks(worker)
 
         install_httpx_hook(worker)
         install_langchain_hook(worker, max_output_chars=max_output_chars)

@@ -471,7 +471,7 @@ def test_sitecustomize_zero_code_injection_and_env_pop():
             time.sleep(0.01)
 
         assert [m["event_type"] for m in messages] == ["RUN_START", "RUN_END"]
-        assert messages[-1]["payload"] == {}
+        assert messages[-1]["payload"] == {"exit_status": 0}
         for msg in messages:
             assert validate_worker_message(msg) == []
             assert msg["run_id"] == "run-sitecustomize-001"
@@ -962,6 +962,285 @@ def test_hooks_skip_gracefully_when_optional_libraries_missing(monkeypatch, caps
     assert "[Agent Guardian Warning]" in err
     assert "skipping HTTPX hook" in err
     assert "skipping LangChain tool hook" in err
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Cross-platform check for whether an OS process PID is still running."""
+    if os.name == "nt":
+        import ctypes
+
+        synchronize = 0x00100000
+        wait_timeout = 0x00000102
+        handle = ctypes.windll.kernel32.OpenProcess(synchronize, False, int(pid))
+        if not handle:
+            return False
+        try:
+            return ctypes.windll.kernel32.WaitForSingleObject(handle, 0) == wait_timeout
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def test_stage_1e_exit_status_stored_for_system_exit_uncaught_and_normal(tmp_path: Path, monkeypatch):
+    import sqlite3
+
+    db_file = tmp_path / "exit_status_e2e.db"
+
+    # (1) agent "raise SystemExit(7)" -> RUN_END payload {"exit_status": 7} stored and CLI returns 7
+    monkeypatch.setenv("GUARDIAN_RUN_ID", "run-exit-7")
+    rc_seven = cli_main(["run", "--db", str(db_file), "--", "python", "-c", "raise SystemExit(7)"])
+    assert rc_seven == 7
+
+    # (2) uncaught exception -> exit_status 1 stored and CLI returns 1
+    monkeypatch.setenv("GUARDIAN_RUN_ID", "run-exit-uncaught")
+    rc_uncaught = cli_main(
+        ["run", "--db", str(db_file), "--", "python", "-c", "raise RuntimeError('unhandled boom')"]
+    )
+    assert rc_uncaught == 1
+
+    # (3) normal end (including caught SystemExit before normal finish) -> exit_status 0 stored
+    monkeypatch.setenv("GUARDIAN_RUN_ID", "run-exit-normal")
+    normal_script = (
+        "try:\n"
+        "    raise SystemExit(9)\n"
+        "except SystemExit:\n"
+        "    pass\n"
+        "x = 2 + 2\n"
+    )
+    rc_normal = cli_main(["run", "--db", str(db_file), "--", "python", "-c", normal_script])
+    assert rc_normal == 0
+
+    with sqlite3.connect(db_file) as conn:
+        rows = {
+            run_id: (exit_status, ended_at)
+            for run_id, exit_status, ended_at in conn.execute(
+                "SELECT run_id, exit_status, ended_at FROM runs"
+            ).fetchall()
+        }
+
+    assert rows["run-exit-7"][0] == 7 and rows["run-exit-7"][1] is not None
+    assert rows["run-exit-uncaught"][0] == 1 and rows["run-exit-uncaught"][1] is not None
+    assert rows["run-exit-normal"][0] == 0 and rows["run-exit-normal"][1] is not None
+
+
+@pytest.mark.parametrize(
+    ("snippet", "expected_rc", "expected_payload_code"),
+    [
+        ("raise SystemExit(7)", 7, 7),
+        ("import sys; sys.exit(None)", 0, 0),
+        ("import sys; sys.exit('fatal text')", 1, 1),
+        ("raise ValueError('uncaught')", 1, 1),
+        ("x = 1", 0, 0),
+    ],
+)
+def test_stage_1e_run_end_wire_payload_exit_status(
+    snippet: str,
+    expected_rc: int,
+    expected_payload_code: int,
+):
+    received: queue.Queue[bytes] = queue.Queue(maxsize=100)
+    server = IngestServer(0, received)
+    server.start()
+    try:
+        port = server.server_address[1]
+        inject_dir = str(Path(__file__).resolve().parents[2] / "src" / "agent_guardian" / "bootstrap" / "inject")
+        env = os.environ.copy()
+        existing_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{inject_dir}{os.pathsep}{existing_py}" if existing_py else inject_dir
+        env["GUARDIAN_PORT"] = str(port)
+        env["GUARDIAN_RUN_ID"] = "run-wire-exit"
+
+        proc = subprocess.run([sys.executable, "-c", snippet], env=env, capture_output=True, text=True, timeout=10)
+        assert proc.returncode == expected_rc
+
+        deadline = time.monotonic() + 2.0
+        messages: list[dict] = []
+        while time.monotonic() < deadline:
+            while not received.empty():
+                messages.append(json.loads(received.get_nowait().decode("utf-8")))
+            if messages and messages[-1]["event_type"] == "RUN_END":
+                break
+            time.sleep(0.01)
+
+        assert [m["event_type"] for m in messages] == ["RUN_START", "RUN_END"]
+        assert messages[-1]["payload"] == {"exit_status": expected_payload_code}
+        assert validate_worker_message(messages[-1]) == []
+    finally:
+        server.stop()
+
+
+def test_launcher_interrupt_terminates_sleeping_agent_and_supervisor_within_bound(tmp_path: Path):
+    db_file = tmp_path / "interrupt_test.db"
+    child_pid_file = tmp_path / "child.pid"
+    sup_pid_file = tmp_path / "supervisor.pid"
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+
+    sleeping_agent = tmp_path / "sleeping_agent.py"
+    sleeping_agent.write_text(
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    launcher_driver = tmp_path / "run_launcher_interrupt.py"
+    launcher_driver.write_text(
+        "import pathlib, signal, sys, threading, time\n"
+        "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+        f"sys.path.insert(0, {src_dir!r})\n"
+        "from agent_guardian.cli.launcher import _spawn_supervisor_default, launch_agent\n"
+        f"child_pf = pathlib.Path({str(child_pid_file)!r})\n"
+        f"sup_pf = pathlib.Path({str(sup_pid_file)!r})\n"
+        "def recording_spawner(db_path):\n"
+        "    proc = _spawn_supervisor_default(db_path)\n"
+        "    sup_pf.write_text(str(proc.pid), encoding='utf-8')\n"
+        "    return proc\n"
+        "def trigger_ctrl_c():\n"
+        "    deadline = time.monotonic() + 8.0\n"
+        "    while time.monotonic() < deadline:\n"
+        "        if child_pf.exists() and sup_pf.exists():\n"
+        "            time.sleep(0.1)\n"
+        "            signal.raise_signal(signal.SIGINT)\n"
+        "            return\n"
+        "        time.sleep(0.02)\n"
+        "threading.Thread(target=trigger_ctrl_c, daemon=True).start()\n"
+        "rc = launch_agent(\n"
+        f"    [sys.executable, {str(sleeping_agent)!r}],\n"
+        f"    db_path={str(db_file)!r},\n"
+        "    terminate_timeout=2.0,\n"
+        "    supervisor_spawner=recording_spawner,\n"
+        ")\n"
+        "raise SystemExit(rc)\n",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, str(launcher_driver)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        # Wait until both child and Supervisor PIDs are recorded, then measure bounded shutdown time.
+        wait_start = time.monotonic()
+        while not (child_pid_file.exists() and sup_pid_file.exists()):
+            assert time.monotonic() - wait_start < 8.0, "Timed out waiting for child and Supervisor startup"
+            assert proc.poll() is None, f"Launcher exited prematurely: {proc.stderr.read() if proc.stderr else ''}"
+            time.sleep(0.02)
+
+        interrupt_clock = time.monotonic()
+        rc = proc.wait(timeout=5.0)
+        shutdown_elapsed = time.monotonic() - interrupt_clock
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    assert rc == 130
+    assert shutdown_elapsed < 5.0
+
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    sup_pid = int(sup_pid_file.read_text(encoding="utf-8").strip())
+
+    # Allow brief OS process-table reap check within remaining bound
+    reap_deadline = interrupt_clock + 5.0
+    while (_pid_is_alive(child_pid) or _pid_is_alive(sup_pid)) and time.monotonic() < reap_deadline:
+        time.sleep(0.05)
+
+    assert not _pid_is_alive(child_pid), f"Child agent PID {child_pid} still alive after Ctrl+C"
+    assert not _pid_is_alive(sup_pid), f"Supervisor PID {sup_pid} still alive after Ctrl+C"
+
+
+def test_launcher_sigterm_forwards_and_cleans_up(tmp_path: Path):
+    import signal
+
+    db_file = tmp_path / "sigterm_test.db"
+    child_pid_file = tmp_path / "sigterm_child.pid"
+    sup_pid_file = tmp_path / "sigterm_sup.pid"
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+
+    sleeping_agent = tmp_path / "sigterm_sleeping_agent.py"
+    sleeping_agent.write_text(
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    launcher_driver = tmp_path / "run_launcher_sigterm.py"
+    launcher_driver.write_text(
+        "import pathlib, signal, sys, threading, time\n"
+        f"sys.path.insert(0, {src_dir!r})\n"
+        "from agent_guardian.cli.launcher import _spawn_supervisor_default, launch_agent\n"
+        f"child_pf = pathlib.Path({str(child_pid_file)!r})\n"
+        f"sup_pf = pathlib.Path({str(sup_pid_file)!r})\n"
+        "def recording_spawner(db_path):\n"
+        "    proc = _spawn_supervisor_default(db_path)\n"
+        "    sup_pf.write_text(str(proc.pid), encoding='utf-8')\n"
+        "    return proc\n"
+        "def trigger_sigterm():\n"
+        "    deadline = time.monotonic() + 8.0\n"
+        "    while time.monotonic() < deadline:\n"
+        "        if child_pf.exists() and sup_pf.exists():\n"
+        "            time.sleep(0.1)\n"
+        "            signal.raise_signal(signal.SIGTERM)\n"
+        "            return\n"
+        "        time.sleep(0.02)\n"
+        "threading.Thread(target=trigger_sigterm, daemon=True).start()\n"
+        "rc = launch_agent(\n"
+        f"    [sys.executable, {str(sleeping_agent)!r}],\n"
+        f"    db_path={str(db_file)!r},\n"
+        "    terminate_timeout=2.0,\n"
+        "    supervisor_spawner=recording_spawner,\n"
+        ")\n"
+        "raise SystemExit(rc)\n",
+        encoding="utf-8",
+    )
+
+    completed = subprocess.run(
+        [sys.executable, str(launcher_driver)],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    assert completed.returncode == 128 + int(signal.SIGTERM)
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    sup_pid = int(sup_pid_file.read_text(encoding="utf-8").strip())
+    assert not _pid_is_alive(child_pid)
+    assert not _pid_is_alive(sup_pid)
+
+
+def test_launcher_ctrl_c_preserves_child_own_exit_code_when_already_exited(tmp_path: Path, monkeypatch):
+    class _AlreadyExitedChild:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.returncode = 9
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise KeyboardInterrupt
+
+        def poll(self) -> int:
+            return 9
+
+    def _unready_spawner(_db: Path) -> subprocess.Popen[str]:
+        raise RuntimeError("skip supervisor")
+
+    monkeypatch.setattr("agent_guardian.cli.launcher.subprocess.Popen", _AlreadyExitedChild)
+    rc = launch_agent(
+        ["python", "-c", "pass"],
+        db_path=tmp_path / "own_code.db",
+        supervisor_spawner=_unready_spawner,
+    )
+    assert rc == 9
 
 
 

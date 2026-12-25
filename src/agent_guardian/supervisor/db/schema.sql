@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS runs (
     started_at TEXT NOT NULL,
     ended_at TEXT,
     last_heartbeat_at TEXT,
-    dropped_count INTEGER NOT NULL DEFAULT 0
+    dropped_count INTEGER NOT NULL DEFAULT 0,
+    exit_status INTEGER
 );
 

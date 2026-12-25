@@ -64,8 +64,14 @@ class Worker:
 
         self._started = False
         self._shutdown_done = False
+        self._exit_status = 0  # REQ-1.8: default normal exit status is 0 unless exit/exception hooks record otherwise
         self._stop_event = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
+
+    def record_exit_status(self, code: int) -> None:
+        """Record the agent's intended process exit code for atexit RUN_END emission (REQ-1.8)."""
+        with self._lifecycle_lock:
+            self._exit_status = int(code)
 
     def next_seq(self) -> int:
         """Return the next thread-safe monotonic sequence number (1, 2, ...)."""
@@ -183,11 +189,16 @@ class Worker:
 
     @safe_telemetry
     def shutdown(self, exit_status: int | None = None) -> None:
-        """Idempotently stop heartbeats, build RUN_END once, and flush sender within 2.0s."""
+        """Idempotently stop heartbeats, build RUN_END once, and flush sender within 2.0s.
+
+        Note (REQ-1.8 limitation): calling os._exit() terminates the process immediately at
+        the OS level, bypassing Python atexit handlers and RUN_END telemetry emission.
+        """
         with self._lifecycle_lock:
             if self._shutdown_done:
                 return
             self._shutdown_done = True
+            resolved_exit_status = self._exit_status if exit_status is None else int(exit_status)
 
         self._stop_event.set()
         try:
@@ -202,7 +213,7 @@ class Worker:
             except Exception:
                 pass
 
-        run_end_payload: dict[str, Any] = {} if exit_status is None else {"exit_status": int(exit_status)}
+        run_end_payload: dict[str, Any] = {"exit_status": resolved_exit_status}
         run_end_msg = self.build_envelope(
             "RUN_END",
             run_end_payload,

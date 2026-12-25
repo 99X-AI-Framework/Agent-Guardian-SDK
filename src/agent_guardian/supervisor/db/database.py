@@ -21,6 +21,10 @@ def init_db(path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=5000;")
     schema_sql = SCHEMA_FILE.read_text(encoding="utf-8")
     conn.executescript(schema_sql)
+    # INTEGRATION(M1->M2): ensure runs.exit_status exists on pre-existing SQLite databases (REQ-1.8, REQ-4.3, REQ-4.4).
+    run_cols = {row[1] for row in conn.execute("PRAGMA table_info(runs);").fetchall()}
+    if "exit_status" not in run_cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN exit_status INTEGER;")
     conn.commit()
     return conn
 
@@ -96,14 +100,18 @@ def update_run(conn: sqlite3.Connection, msg: dict[str, Any]) -> None:
             (run_id, timestamp, timestamp, dropped_count),
         )
     elif event_type == "RUN_END":
+        # INTEGRATION(M1->M2): persist integer RUN_END exit_status via single Supervisor DB writer (REQ-1.8, REQ-4.3).
+        raw_exit = payload.get("exit_status")
+        exit_status = raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
         conn.execute(
             """
-            INSERT INTO runs (run_id, started_at, ended_at, last_heartbeat_at, dropped_count)
-            VALUES (?, ?, ?, ?, 0)
+            INSERT INTO runs (run_id, started_at, ended_at, last_heartbeat_at, dropped_count, exit_status)
+            VALUES (?, ?, ?, ?, 0, ?)
             ON CONFLICT(run_id) DO UPDATE SET
-                ended_at = excluded.ended_at
+                ended_at = excluded.ended_at,
+                exit_status = COALESCE(excluded.exit_status, runs.exit_status)
             """,
-            (run_id, timestamp, timestamp, timestamp),
+            (run_id, timestamp, timestamp, timestamp, exit_status),
         )
     conn.commit()
 
