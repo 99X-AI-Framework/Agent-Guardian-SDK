@@ -21,7 +21,7 @@ def init_db(path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=5000;")
     schema_sql = SCHEMA_FILE.read_text(encoding="utf-8")
     conn.executescript(schema_sql)
-    # INTEGRATION(M1->M2): ensure runs.exit_status, runs.supervision_level, and runs.coverage exist on pre-existing DBs (REQ-1.3, REQ-1.4, REQ-1.8, REQ-4.4).
+    # INTEGRATION(M1->M2): ensure runs.exit_status, runs.supervision_level, runs.coverage, and runs.unsupported_transports exist on pre-existing DBs (REQ-1.3..REQ-1.5, REQ-1.8, REQ-4.4).
     run_cols = {row[1] for row in conn.execute("PRAGMA table_info(runs);").fetchall()}
     if "exit_status" not in run_cols:
         conn.execute("ALTER TABLE runs ADD COLUMN exit_status INTEGER;")
@@ -29,8 +29,39 @@ def init_db(path: str | Path) -> sqlite3.Connection:
         conn.execute("ALTER TABLE runs ADD COLUMN supervision_level INTEGER;")
     if "coverage" not in run_cols:
         conn.execute("ALTER TABLE runs ADD COLUMN coverage TEXT;")
+    if "unsupported_transports" not in run_cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN unsupported_transports TEXT;")
     conn.commit()
     return conn
+
+
+def _merge_unsupported_transports(
+    conn: sqlite3.Connection,
+    run_id: str,
+    incoming: Any,
+) -> str | None:
+    """Merge incoming unsupported_transports list with any already stored on runs (REQ-1.5)."""
+    new_items = [str(x) for x in incoming if isinstance(x, str) and x] if isinstance(incoming, list) else []
+    existing_row = conn.execute(
+        "SELECT unsupported_transports FROM runs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    merged: list[str] = []
+    if existing_row and existing_row[0]:
+        try:
+            parsed = json.loads(existing_row[0])
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if isinstance(item, str) and item and item not in merged:
+                        merged.append(item)
+        except Exception:
+            pass
+    for item in new_items:
+        if item not in merged:
+            merged.append(item)
+    if not merged and incoming is None and (not existing_row or existing_row[0] is None):
+        return None
+    return json.dumps(merged, separators=(",", ":"))
 
 
 def insert_event(conn: sqlite3.Connection, event: dict[str, Any]) -> int:
@@ -104,20 +135,22 @@ def update_run(conn: sqlite3.Connection, msg: dict[str, Any]) -> None:
             (run_id, timestamp, timestamp, dropped_count),
         )
     elif event_type == "BOOTSTRAP_STATUS":
-        # INTEGRATION(M1->M2/M4): persist worker hook report and declared supervision level/coverage via single Supervisor writer (REQ-1.3, REQ-1.4, REQ-4.3).
+        # INTEGRATION(M1->M2/M4): persist worker hook report, declared level/coverage, and unsupported transports (REQ-1.3..REQ-1.5, REQ-4.3).
         raw_level = payload.get("supervision_level")
         level = raw_level if isinstance(raw_level, int) and not isinstance(raw_level, bool) else None
         raw_cov = payload.get("coverage")
         coverage = str(raw_cov) if isinstance(raw_cov, str) and raw_cov else None
+        unsup_json = _merge_unsupported_transports(conn, run_id, payload.get("unsupported_transports"))
         conn.execute(
             """
-            INSERT INTO runs (run_id, started_at, last_heartbeat_at, dropped_count, supervision_level, coverage)
-            VALUES (?, ?, ?, 0, ?, ?)
+            INSERT INTO runs (run_id, started_at, last_heartbeat_at, dropped_count, supervision_level, coverage, unsupported_transports)
+            VALUES (?, ?, ?, 0, ?, ?, ?)
             ON CONFLICT(run_id) DO UPDATE SET
                 supervision_level = COALESCE(excluded.supervision_level, runs.supervision_level),
-                coverage = COALESCE(excluded.coverage, runs.coverage)
+                coverage = COALESCE(excluded.coverage, runs.coverage),
+                unsupported_transports = COALESCE(excluded.unsupported_transports, runs.unsupported_transports)
             """,
-            (run_id, timestamp, timestamp, level, coverage),
+            (run_id, timestamp, timestamp, level, coverage, unsup_json),
         )
         for item in payload.get("hooks") or []:
             if not isinstance(item, dict):
@@ -142,18 +175,20 @@ def update_run(conn: sqlite3.Connection, msg: dict[str, Any]) -> None:
                 ),
             )
     elif event_type == "RUN_END":
-        # INTEGRATION(M1->M2): persist integer RUN_END exit_status via single Supervisor DB writer (REQ-1.8, REQ-4.3).
+        # INTEGRATION(M1->M2): persist integer RUN_END exit_status and late unsupported_transports via single Supervisor DB writer (REQ-1.5, REQ-1.8, REQ-4.3).
         raw_exit = payload.get("exit_status")
         exit_status = raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+        unsup_json = _merge_unsupported_transports(conn, run_id, payload.get("unsupported_transports"))
         conn.execute(
             """
-            INSERT INTO runs (run_id, started_at, ended_at, last_heartbeat_at, dropped_count, exit_status)
-            VALUES (?, ?, ?, ?, 0, ?)
+            INSERT INTO runs (run_id, started_at, ended_at, last_heartbeat_at, dropped_count, exit_status, unsupported_transports)
+            VALUES (?, ?, ?, ?, 0, ?, ?)
             ON CONFLICT(run_id) DO UPDATE SET
                 ended_at = excluded.ended_at,
-                exit_status = COALESCE(excluded.exit_status, runs.exit_status)
+                exit_status = COALESCE(excluded.exit_status, runs.exit_status),
+                unsupported_transports = COALESCE(excluded.unsupported_transports, runs.unsupported_transports)
             """,
-            (run_id, timestamp, timestamp, timestamp, exit_status),
+            (run_id, timestamp, timestamp, timestamp, exit_status, unsup_json),
         )
     conn.commit()
 

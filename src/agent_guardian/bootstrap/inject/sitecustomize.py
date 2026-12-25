@@ -19,6 +19,7 @@ from typing import Any
 
 
 _ACTIVE_WORKER: Any = None
+_BOOTSTRAP_HOOK_STATUSES: list[Any] = []
 _EXIT_HOOKS_INSTALLED = False
 _RETURN_OPCODES = frozenset(
     code
@@ -192,7 +193,7 @@ def _bootstrap() -> None:
         httpx_status = install_httpx_hook(worker)
         lc_status = install_langchain_hook(worker, max_output_chars=max_output_chars)
         lg_status = install_langgraph_hook(worker, langchain_status=lc_status)
-        worker.report_bootstrap_status([httpx_status, lc_status, lg_status])
+        _BOOTSTRAP_HOOK_STATUSES[:] = [httpx_status, lc_status, lg_status]
         _ACTIVE_WORKER = worker
     except Exception as exc:
         _log_bootstrap_warning("Bootstrap initialization failed", exc)
@@ -256,3 +257,5 @@ def _chain_existing_sitecustomize() -> None:
 
 _bootstrap()
 _chain_existing_sitecustomize()
+if _ACTIVE_WORKER is not None:
+    _ACTIVE_WORKER.report_bootstrap_status(_BOOTSTRAP_HOOK_STATUSES)

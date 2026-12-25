@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS runs (
     dropped_count INTEGER NOT NULL DEFAULT 0,
     exit_status INTEGER,
     supervision_level INTEGER,
-    coverage TEXT
+    coverage TEXT,
+    unsupported_transports TEXT
 );
 
 CREATE TABLE IF NOT EXISTS run_hooks (

@@ -334,18 +334,36 @@ def test_unconfirmed_bootstrap_reports_unavailable_and_launcher_never_opens_sqli
     finally:
         ro_conn.close()
 
-    # 2. Child that runs with -I (isolated mode, ignores PYTHONPATH/sitecustomize) -> UNAVAILABLE
+    # 2. Normal Python command whose Supervisor never persists BOOTSTRAP_STATUS -> UNAVAILABLE timeout
+    import subprocess
+    import sys
+
+    def noop_ready_spawner(_db: Path) -> subprocess.Popen[str]:
+        # Emits GUARDIAN_READY on an ephemeral port without writing to _db so bootstrap never confirms
+        return subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import socket, time; s=socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(5); "
+                "print(f'GUARDIAN_READY port={s.getsockname()[1]}', flush=True); time.sleep(1.0); s.close()",
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
     connect_calls.clear()
     monkeypatch.setenv("GUARDIAN_RUN_ID", "run-ro-unconfirmed")
-    rc_iso = launcher.launch_agent(
-        ["python", "-I", "-c", "x = 99"],
+    rc_unconf = launcher.launch_agent(
+        ["python", "-c", "x = 99"],
         db_path=db_file,
         connect_timeout=0.5,
+        supervisor_spawner=noop_ready_spawner,
     )
-    assert rc_iso == 0
-    err_iso = capsys.readouterr().err
-    assert "[Agent Guardian] Coverage: UNAVAILABLE cause: bootstrap did not confirm within 0.5s" in err_iso
-    assert "Coverage: FULL" not in err_iso
+    assert rc_unconf == 0
+    err_unconf = capsys.readouterr().err
+    assert "[Agent Guardian] Coverage: UNAVAILABLE cause: bootstrap did not confirm within 0.5s" in err_unconf
+    assert "Coverage: FULL" not in err_unconf
+    assert len(connect_calls) >= 1
     for args, kwargs in connect_calls:
         assert kwargs.get("uri") is True
         assert str(args[0]).endswith("?mode=ro")

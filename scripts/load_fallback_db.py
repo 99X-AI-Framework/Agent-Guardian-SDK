@@ -33,6 +33,7 @@ RUN_COLUMNS = (
     "exit_status",
     "supervision_level",
     "coverage",
+    "unsupported_transports",
 )
 
 EVENT_COLUMNS = (

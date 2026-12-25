@@ -21,6 +21,7 @@ from agent_guardian.bootstrap.sender import (
     Sender,
     parse_connect_timeout,
 )
+from agent_guardian.cli.compat_checks import detect_unsupported_transports
 from agent_guardian.contract import DEFAULT_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS
 
 
@@ -208,11 +209,16 @@ class Worker:
             return None
 
         self.bootstrap_report_note = None
+        detected_transports = (
+            list(unsupported_transports)
+            if unsupported_transports is not None
+            else detect_unsupported_transports()
+        )
         payload: dict[str, Any] = {
             "supervision_level": evaluation.supervision_level,
             "coverage": evaluation.coverage,
             "checkpointer_detected": bool(checkpointer_detected),
-            "unsupported_transports": list(unsupported_transports or []),
+            "unsupported_transports": detected_transports,
             "hooks": [h.to_dict() for h in hook_list],
         }
         envelope = self.build_envelope("BOOTSTRAP_STATUS", payload, step_id="step-0")
@@ -281,6 +287,9 @@ class Worker:
                 pass
 
         run_end_payload: dict[str, Any] = {"exit_status": resolved_exit_status}
+        if self.protocol_version != "1.0":
+            # REQ-1.5: lightweight sys.modules transport check at RUN_END under v1.1.
+            run_end_payload["unsupported_transports"] = detect_unsupported_transports()
         run_end_msg = self.build_envelope(
             "RUN_END",
             run_end_payload,

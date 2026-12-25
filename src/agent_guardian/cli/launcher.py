@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,12 @@ from agent_guardian.bootstrap.hook_report import (
 )
 from agent_guardian.bootstrap.hooks.langchain_callbacks import DEFAULT_MAX_OUTPUT_CHARS
 from agent_guardian.bootstrap.sender import DEFAULT_CONNECT_TIMEOUT_SEC
+from agent_guardian.cli.compat_checks import (
+    EMBEDDED_INTERPRETER_REASON,
+    format_unsupported_mode_line,
+    format_unsupported_transports_warning,
+    inspect_command_compatibility,
+)
 
 
 READY_PATTERN = re.compile(r"GUARDIAN_READY\s+port=(\d+)")
@@ -230,10 +237,35 @@ def _open_db_readonly(db_path: Path) -> sqlite3.Connection:
     return sqlite3.connect(ro_uri, uri=True, timeout=1.0)
 
 
+def _parse_stored_transports(raw_json: Any) -> list[str]:
+    if not raw_json or not isinstance(raw_json, str):
+        return []
+    try:
+        parsed = json.loads(raw_json)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(x) for x in parsed if isinstance(x, str) and x]
+
+
+def _emit_new_transport_warnings(
+    transports: Sequence[str],
+    warned_transports: set[str],
+    warned_lock: threading.Lock,
+) -> None:
+    with warned_lock:
+        fresh = [t for t in transports if t not in warned_transports]
+        if not fresh:
+            return
+        warned_transports.update(fresh)
+    print(format_unsupported_transports_warning(fresh), file=sys.stderr, flush=True)
+
+
 def _read_bootstrap_record_readonly(
     db_path: Path,
     run_id: str,
-) -> tuple[int | None, str | None, list[HookStatus]] | None:
+) -> tuple[int | None, str | None, list[HookStatus], list[str]] | None:
     """Query runs and run_hooks read-only for run_id's BOOTSTRAP_STATUS record."""
     if not db_path.exists():
         return None
@@ -241,7 +273,7 @@ def _read_bootstrap_record_readonly(
     try:
         conn = _open_db_readonly(db_path)
         run_row = conn.execute(
-            "SELECT supervision_level, coverage FROM runs WHERE run_id = ?",
+            "SELECT supervision_level, coverage, unsupported_transports FROM runs WHERE run_id = ?",
             (run_id,),
         ).fetchone()
         if run_row is None or (run_row[0] is None and run_row[1] is None):
@@ -260,7 +292,8 @@ def _read_bootstrap_record_readonly(
             )
             for r in hook_rows
         ]
-        return (run_row[0], run_row[1], hooks)
+        transports = _parse_stored_transports(run_row[2])
+        return (run_row[0], run_row[1], hooks, transports)
     except sqlite3.Error:
         return None
     finally:
@@ -271,16 +304,54 @@ def _read_bootstrap_record_readonly(
                 pass
 
 
+def _warn_post_run_unsupported_transports_readonly(
+    db_path: Path,
+    run_id: str,
+    warned_transports: set[str],
+    warned_lock: threading.Lock,
+    timeout: float = 0.5,
+) -> None:
+    """REQ-1.5, REQ-4.3: After agent exit, poll runs read-only briefly for RUN_END unsupported_transports."""
+    if not db_path.exists():
+        return
+    deadline = time.monotonic() + max(0.05, timeout)
+    while time.monotonic() < deadline:
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = _open_db_readonly(db_path)
+            row = conn.execute(
+                "SELECT ended_at, unsupported_transports FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is not None and row[0] is not None:
+                transports = _parse_stored_transports(row[1])
+                if transports:
+                    _emit_new_transport_warnings(transports, warned_transports, warned_lock)
+                return
+        except sqlite3.Error:
+            return
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        time.sleep(0.02)
+
+
 def _poll_bootstrap_confirmation(
     *,
     db_path: Path,
     run_id: str,
     connect_timeout: float,
     protocol_version: str,
+    is_python_interpreter: bool,
+    warned_transports: set[str],
+    warned_lock: threading.Lock,
     agent_proc: subprocess.Popen[Any],
     stop_event: threading.Event,
 ) -> None:
-    """REQ-1.3, REQ-1.4, SRS 3.1.1, SRS 4.1: Poll SQLite read-only until worker confirms or connect_timeout expires."""
+    """REQ-1.3..REQ-1.5, SRS 3.1.1, SRS 4.1: Poll SQLite read-only until worker confirms or connect_timeout expires."""
     bounded_timeout = max(0.05, float(connect_timeout))
     deadline = time.monotonic() + bounded_timeout
     post_exit_deadline: float | None = None
@@ -288,12 +359,14 @@ def _poll_bootstrap_confirmation(
     while not stop_event.is_set():
         record = _read_bootstrap_record_readonly(db_path, run_id)
         if record is not None:
-            stored_level, _stored_coverage, hooks = record
+            stored_level, _stored_coverage, hooks, transports = record
             evaluation = evaluate_hook_report(
                 hooks,
                 checkpointer_detected=(stored_level == 3),
             )
             print(format_coverage_line(evaluation), file=sys.stderr, flush=True)
+            if transports:
+                _emit_new_transport_warnings(transports, warned_transports, warned_lock)
             return
 
         now = time.monotonic()
@@ -309,6 +382,11 @@ def _poll_bootstrap_confirmation(
         stop_event.wait(timeout=0.025)
 
     if stop_event.is_set():
+        return
+
+    if not is_python_interpreter:
+        print(format_unsupported_mode_line(EMBEDDED_INTERPRETER_REASON), file=sys.stderr, flush=True)
+        print(format_unavailable_line(EMBEDDED_INTERPRETER_REASON), file=sys.stderr, flush=True)
         return
 
     if protocol_version == "1.0":
@@ -377,6 +455,7 @@ def launch_agent(
 ) -> int:
     """Spawn Supervisor, perform readiness handshake (failing open on timeout), and execute the agent."""
     resolved_cmd = _resolve_agent_command(command)
+    compat = inspect_command_compatibility(resolved_cmd, os.environ)
     resolved_db = resolve_db_path(db_path)
     resolved_run_id = run_id or os.environ.get("GUARDIAN_RUN_ID") or f"run-{uuid.uuid4().hex[:8]}"
 
@@ -385,6 +464,8 @@ def launch_agent(
     agent_proc: subprocess.Popen[Any] | None = None
     confirm_thread: threading.Thread | None = None
     confirm_stop_event = threading.Event()
+    warned_transports: set[str] = set()
+    warned_lock = threading.Lock()
     interrupted = False
     port: int | None = None
     failure_cause: str | None = None
@@ -404,38 +485,49 @@ def launch_agent(
             installed_sigterm = False
 
     try:
-        try:
-            supervisor_proc = spawner(resolved_db)
-            port, failure_cause = _wait_for_supervisor_port(supervisor_proc, timeout=connect_timeout)
-            if supervisor_proc.stdout is not None:
-                try:
-                    supervisor_proc.stdout.close()
-                except Exception:
-                    pass
-        except Exception as exc:
-            failure_cause = f"failed to spawn Supervisor ({type(exc).__name__}: {exc})"
-            port = None
+        if compat.safepath_note:
+            print(compat.safepath_note, file=sys.stderr, flush=True)
 
-        if port is None:
-            cause_text = failure_cause or "unknown readiness failure"
-            print(
-                f"[Agent Guardian] Coverage: UNAVAILABLE cause: Supervisor not ready ({cause_text}). Launching agent unsupervised (fail-open).",
-                file=sys.stderr,
-                flush=True,
-            )
-            _cleanup_supervisor(supervisor_proc, graceful_timeout=0.1)
-            supervisor_proc = None
+        if not compat.is_supported_launch:
+            # REQ-1.5: detect -I / -E / -S before launch, label coverage UNAVAILABLE, and run agent fail-open.
+            reason = compat.unsupported_reason or "isolated interpreter mode: bootstrap cannot load"
+            print(format_unsupported_mode_line(reason), file=sys.stderr, flush=True)
+            print(format_unavailable_line(reason), file=sys.stderr, flush=True)
             agent_env = build_agent_env(port=None, run_id=None)
             active_protocol_version = "1.0"
         else:
-            agent_env = build_agent_env(
-                port=port,
-                run_id=resolved_run_id,
-                db_path=resolved_db,
-                connect_timeout=connect_timeout,
-                max_output_chars=max_output_chars,
-            )
-            active_protocol_version = agent_env.get("GUARDIAN_PROTOCOL_VERSION", "1.1")
+            try:
+                supervisor_proc = spawner(resolved_db)
+                port, failure_cause = _wait_for_supervisor_port(supervisor_proc, timeout=connect_timeout)
+                if supervisor_proc.stdout is not None:
+                    try:
+                        supervisor_proc.stdout.close()
+                    except Exception:
+                        pass
+            except Exception as exc:
+                failure_cause = f"failed to spawn Supervisor ({type(exc).__name__}: {exc})"
+                port = None
+
+            if port is None:
+                cause_text = failure_cause or "unknown readiness failure"
+                print(
+                    f"[Agent Guardian] Coverage: UNAVAILABLE cause: Supervisor not ready ({cause_text}). Launching agent unsupervised (fail-open).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _cleanup_supervisor(supervisor_proc, graceful_timeout=0.1)
+                supervisor_proc = None
+                agent_env = build_agent_env(port=None, run_id=None)
+                active_protocol_version = "1.0"
+            else:
+                agent_env = build_agent_env(
+                    port=port,
+                    run_id=resolved_run_id,
+                    db_path=resolved_db,
+                    connect_timeout=connect_timeout,
+                    max_output_chars=max_output_chars,
+                )
+                active_protocol_version = agent_env.get("GUARDIAN_PROTOCOL_VERSION", "1.1")
 
         # REQ-1.8: use Popen + poll/sleep slices so Ctrl+C (Windows sigint_event & POSIX EINTR)
         # and SIGTERM wake immediately and cleanly terminate child and Supervisor.
@@ -448,6 +540,9 @@ def launch_agent(
                     "run_id": resolved_run_id,
                     "connect_timeout": connect_timeout,
                     "protocol_version": active_protocol_version,
+                    "is_python_interpreter": compat.is_python_interpreter,
+                    "warned_transports": warned_transports,
+                    "warned_lock": warned_lock,
                     "agent_proc": agent_proc,
                     "stop_event": confirm_stop_event,
                 },
@@ -461,6 +556,13 @@ def launch_agent(
             if rc is not None:
                 if confirm_thread is not None:
                     confirm_thread.join(timeout=max(0.2, float(connect_timeout) + 0.5))
+                if port is not None:
+                    _warn_post_run_unsupported_transports_readonly(
+                        resolved_db,
+                        resolved_run_id,
+                        warned_transports,
+                        warned_lock,
+                    )
                 return int(rc)
             time.sleep(0.05)
     except KeyboardInterrupt:
