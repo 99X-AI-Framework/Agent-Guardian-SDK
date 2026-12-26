@@ -131,9 +131,13 @@ def _bootstrap() -> None:
     global _ACTIVE_WORKER
 
     try:
-        # Always pop env vars immediately so child subprocesses never hijack the run.
+        # Always pop env vars immediately so child subprocesses never hijack the run or read tokens (REQ-5.4, SRS 5.3).
         port_raw = os.environ.pop("GUARDIAN_PORT", None)
         run_id = os.environ.pop("GUARDIAN_RUN_ID", None)
+        run_token = os.environ.pop("GUARDIAN_RUN_TOKEN", None)
+        directive_port_raw = os.environ.pop("GUARDIAN_DIRECTIVE_PORT", None)
+        directive_timeout_raw = os.environ.pop("GUARDIAN_DIRECTIVE_TIMEOUT_SEC", None)
+        loss_policy_raw = os.environ.pop("GUARDIAN_SUPERVISOR_LOSS_POLICY", None)
         hb_interval_raw = os.environ.pop("GUARDIAN_HEARTBEAT_INTERVAL_SEC", None)
         connect_timeout_raw = os.environ.pop("GUARDIAN_CONNECT_TIMEOUT_SEC", None)
         max_output_chars_raw = os.environ.pop("GUARDIAN_MAX_OUTPUT_CHARS", None)
@@ -188,6 +192,10 @@ def _bootstrap() -> None:
             heartbeat_interval=heartbeat_interval,
             connect_timeout=connect_timeout,
             protocol_version=protocol_version_raw,
+            run_token=run_token,
+            directive_port=directive_port_raw,
+            directive_timeout=directive_timeout_raw,
+            supervisor_loss_policy=loss_policy_raw,
         )
         worker.start()
         _install_exit_status_hooks(worker)

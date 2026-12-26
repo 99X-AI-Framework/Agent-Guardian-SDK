@@ -70,6 +70,8 @@ class Sender:
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_SEC,
         io_timeout: float = 1.0,
         auto_start: bool = True,
+        *,
+        protocol_version: str = "1.0",
     ) -> None:
         if isinstance(port, str) and isinstance(host, int):
             self.host = port
@@ -81,6 +83,7 @@ class Sender:
         self.maxsize = maxsize
         self.connect_timeout = parse_connect_timeout(connect_timeout)
         self.io_timeout = float(io_timeout)
+        self._protocol_version = str(protocol_version)
 
         self.queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=maxsize)
         self._queue = self.queue
@@ -108,6 +111,17 @@ class Sender:
                 self._thread.start()
             except RuntimeError:
                 pass
+
+    @property
+    def protocol_version(self) -> str:
+        """Return the active protocol version agreed with Worker / DirectiveClient (REQ-5.5)."""
+        with self._lock:
+            return self._protocol_version
+
+    def set_protocol_version(self, version: str) -> None:
+        """Synchronize Sender protocol version after REQ-5.5 handshake negotiation."""
+        with self._lock:
+            self._protocol_version = str(version)
 
     @property
     def dropped_count(self) -> int:

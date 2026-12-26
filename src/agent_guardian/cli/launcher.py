@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -90,12 +91,21 @@ def resolve_db_path(db_path: str | Path | None = None) -> Path:
     return resolved
 
 
-def _build_supervisor_env() -> dict[str, str]:
+def generate_run_token() -> str:
+    """Generate a cryptographically random per-run authentication token (REQ-5.4, SRS 5.3)."""
+    return secrets.token_urlsafe(32)
+
+
+def _build_supervisor_env(run_token: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
     src_dir = str(Path(__file__).resolve().parents[2])
     existing = env.get("PYTHONPATH", "")
     if src_dir not in existing.split(os.pathsep):
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else src_dir
+    if run_token is not None:
+        # REQ-5.4, SRS 5.3: pass per-run token via environment (never printed or placed on public argv).
+        # TODO(M4): M4's bidirectional Supervisor server reads GUARDIAN_RUN_TOKEN to verify HELLO frames.
+        env["GUARDIAN_RUN_TOKEN"] = str(run_token)
     return env
 
 
@@ -108,7 +118,7 @@ def _stderr_for_subprocess() -> Any:
         return None
 
 
-def _spawn_supervisor_default(db_path: Path) -> subprocess.Popen[str]:
+def _spawn_supervisor_default(db_path: Path, run_token: str | None = None) -> subprocess.Popen[str]:
     cmd = [
         sys.executable,
         "-m",
@@ -124,7 +134,7 @@ def _spawn_supervisor_default(db_path: Path) -> subprocess.Popen[str]:
         stderr=_stderr_for_subprocess(),
         text=True,
         bufsize=1,
-        env=_build_supervisor_env(),
+        env=_build_supervisor_env(run_token=run_token),
     )
 
 
@@ -404,12 +414,15 @@ def build_agent_env(
     connect_timeout: float | None = DEFAULT_CONNECT_TIMEOUT_SEC,
     max_output_chars: int | None = None,
     protocol_version: str | None = None,
+    run_token: str | None = None,
 ) -> dict[str, str]:
     """Prepare the child agent environment with PYTHONPATH injection and GUARDIAN_* variables."""
     env = dict(base_env if base_env is not None else os.environ)
     if port is None or run_id is None:
         env.pop("GUARDIAN_PORT", None)
         env.pop("GUARDIAN_RUN_ID", None)
+        env.pop("GUARDIAN_RUN_TOKEN", None)
+        env.pop("GUARDIAN_DIRECTIVE_PORT", None)
         env.pop("GUARDIAN_CONNECT_TIMEOUT_SEC", None)
         env.pop("GUARDIAN_MAX_OUTPUT_CHARS", None)
         env.pop("GUARDIAN_PROTOCOL_VERSION", None)
@@ -424,6 +437,9 @@ def build_agent_env(
     env["PYTHONPATH"] = os.pathsep.join(parts)
     env["GUARDIAN_PORT"] = str(port)
     env["GUARDIAN_RUN_ID"] = str(run_id)
+    if run_token is not None:
+        # REQ-5.4: pass per-run auth token to worker; sitecustomize.py pops it immediately on startup.
+        env["GUARDIAN_RUN_TOKEN"] = str(run_token)
     if connect_timeout is not None:
         # SRS 5.1: propagate configured IPC connect timeout to worker bootstrap.
         env["GUARDIAN_CONNECT_TIMEOUT_SEC"] = str(connect_timeout)
@@ -458,8 +474,9 @@ def launch_agent(
     compat = inspect_command_compatibility(resolved_cmd, os.environ)
     resolved_db = resolve_db_path(db_path)
     resolved_run_id = run_id or os.environ.get("GUARDIAN_RUN_ID") or f"run-{uuid.uuid4().hex[:8]}"
+    run_token = generate_run_token()
 
-    spawner = supervisor_spawner or _spawn_supervisor_default
+    spawner = supervisor_spawner
     supervisor_proc: subprocess.Popen[str] | None = None
     agent_proc: subprocess.Popen[Any] | None = None
     confirm_thread: threading.Thread | None = None
@@ -497,7 +514,10 @@ def launch_agent(
             active_protocol_version = "1.0"
         else:
             try:
-                supervisor_proc = spawner(resolved_db)
+                if spawner is None:
+                    supervisor_proc = _spawn_supervisor_default(resolved_db, run_token=run_token)
+                else:
+                    supervisor_proc = spawner(resolved_db)
                 port, failure_cause = _wait_for_supervisor_port(supervisor_proc, timeout=connect_timeout)
                 if supervisor_proc.stdout is not None:
                     try:
@@ -526,6 +546,7 @@ def launch_agent(
                     db_path=resolved_db,
                     connect_timeout=connect_timeout,
                     max_output_chars=max_output_chars,
+                    run_token=run_token,
                 )
                 active_protocol_version = agent_env.get("GUARDIAN_PROTOCOL_VERSION", "1.1")
 

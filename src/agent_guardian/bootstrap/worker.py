@@ -10,6 +10,12 @@ import time
 from typing import Any, Sequence
 import uuid
 
+from agent_guardian.bootstrap.directive_client import (
+    DEFAULT_DIRECTIVE_TIMEOUT_SEC,
+    DirectiveClient,
+    normalize_loss_policy,
+    parse_directive_timeout,
+)
 from agent_guardian.bootstrap.hook_report import (
     PROTOCOL_V1_0_UNAVAILABLE_NOTE,
     BootstrapEvaluation,
@@ -53,7 +59,12 @@ class Worker:
         heartbeat_interval: float = 5.0,
         connect_timeout: float | str | None = None,
         protocol_version: str | None = None,
+        run_token: str | None = None,
+        directive_port: int | str | None = None,
+        directive_timeout: float | str | None = None,
+        supervisor_loss_policy: str | None = None,
         sender: Sender | None = None,
+        directive_client: DirectiveClient | None = None,
     ) -> None:
         resolved_port = port if port is not None else os.environ.get("GUARDIAN_PORT")
         if resolved_port is None or str(resolved_port).strip() == "":
@@ -84,7 +95,37 @@ class Worker:
         self.sender = (
             sender
             if sender is not None
-            else Sender(port=self.port, connect_timeout=self.connect_timeout)
+            else Sender(
+                port=self.port,
+                connect_timeout=self.connect_timeout,
+                protocol_version=self.protocol_version,
+            )
+        )
+        if hasattr(self.sender, "set_protocol_version") and callable(self.sender.set_protocol_version):
+            self.sender.set_protocol_version(self.protocol_version)
+
+        resolved_dir_port = (
+            int(directive_port)
+            if directive_port is not None and str(directive_port).strip() != ""
+            else self.port
+        )
+        self.directive_timeout = parse_directive_timeout(
+            directive_timeout,
+            default=DEFAULT_DIRECTIVE_TIMEOUT_SEC,
+        )
+        self.supervisor_loss_policy = normalize_loss_policy(supervisor_loss_policy)
+        self.directive_client = (
+            directive_client
+            if directive_client is not None
+            else DirectiveClient(
+                port=resolved_dir_port,
+                run_id=self.run_id,
+                token=run_token,
+                connect_timeout=self.connect_timeout,
+                default_timeout=self.directive_timeout,
+                supervisor_loss_policy=self.supervisor_loss_policy,
+                on_version_negotiated=self.set_protocol_version,
+            )
         )
 
         self._counter_lock = threading.Lock()
@@ -102,6 +143,16 @@ class Worker:
         self.bootstrap_report_note: str | None = None
         self._stop_event = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
+
+    def set_protocol_version(self, version: str) -> None:
+        """Atomically align Worker, telemetry Sender, and DirectiveClient on negotiated version (REQ-5.5)."""
+        resolved = resolve_protocol_version(version)
+        with self._lifecycle_lock:
+            self.protocol_version = resolved
+            if hasattr(self.sender, "set_protocol_version") and callable(self.sender.set_protocol_version):
+                self.sender.set_protocol_version(resolved)
+            if self.directive_client is not None and self.directive_client.negotiated_version is None:
+                self.directive_client.negotiated_version = resolved
 
     def record_exit_status(self, code: int) -> None:
         """Record the agent's intended process exit code for atexit RUN_END emission (REQ-1.8)."""
@@ -330,3 +381,5 @@ class Worker:
             step_id="step-0",
         )
         self.sender.flush(timeout=2.0, final_message=run_end_msg)
+        if self.directive_client is not None:
+            self.directive_client.close()
