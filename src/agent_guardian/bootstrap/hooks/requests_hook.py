@@ -10,7 +10,12 @@ from typing import Any
 from urllib.parse import urlsplit
 import uuid
 
-from agent_guardian.bootstrap.context import current_correlation_id, current_step_id
+from agent_guardian.bootstrap.context import (
+    OWNER_HTTP,
+    current_correlation_id,
+    current_step_id,
+    is_canonical_owner,
+)
 from agent_guardian.bootstrap.hook_report import (
     HOOK_STATE_ACTIVE,
     HOOK_STATE_FAILED,
@@ -65,7 +70,7 @@ def _fallback_next_step_id() -> str:
 
 
 def _allocate_step_id(worker: Any, parent_step_id: str | None, is_transport_detail: bool) -> str:
-    if is_transport_detail and parent_step_id:
+    if parent_step_id:
         return parent_step_id
     if worker is not None and hasattr(worker, "next_step_id") and callable(worker.next_step_id):
         return str(worker.next_step_id())
@@ -223,6 +228,7 @@ def _emit_requests_telemetry(
     duration_ms: int,
     parent_corr_id: str | None,
     parent_step_id: str | None,
+    canonical_owner: bool | None = None,
 ) -> None:
     worker = _ACTIVE_WORKER
     if worker is None:
@@ -230,7 +236,11 @@ def _emit_requests_telemetry(
 
     proto_ver = _worker_protocol_version(worker)
     method, host, path, idempotency_present = _extract_prepared_request_details(request)
-    is_transport_detail = parent_corr_id is not None
+    if canonical_owner is None:
+        resolved_canonical = parent_corr_id is None
+    else:
+        resolved_canonical = bool(canonical_owner)
+    is_transport_detail = not resolved_canonical
     step_id = _allocate_step_id(worker, parent_step_id, is_transport_detail)
     correlation_id = str(uuid.uuid4())
 
@@ -249,6 +259,7 @@ def _emit_requests_telemetry(
     }
     if proto_ver != "1.0":
         payload["transport"] = "requests"
+        payload["canonical_owner"] = resolved_canonical
         payload["http_status"] = http_status
         payload["error_class"] = error_class
         payload["retry_after"] = retry_after
@@ -260,7 +271,7 @@ def _emit_requests_telemetry(
         payload=payload,
         step_id=step_id,
         correlation_id=correlation_id,
-        parent_correlation_id=parent_corr_id if is_transport_detail else None,
+        parent_correlation_id=parent_corr_id,
     )
 
 
@@ -331,11 +342,13 @@ def install_requests_hook(worker: Any = None) -> HookStatus:
                 try:
                     parent_corr_id = current_correlation_id.get()
                     parent_step_id = current_step_id.get()
+                    canonical = is_canonical_owner(OWNER_HTTP)
                     start_time = time.perf_counter()
                 except Exception as exc:
                     log_telemetry_warning("Failed to initialize requests telemetry", exc)
                     parent_corr_id = None
                     parent_step_id = None
+                    canonical = True
                     start_time = 0.0
 
                 status = "ERROR"
@@ -367,6 +380,7 @@ def install_requests_hook(worker: Any = None) -> HookStatus:
                             duration_ms=duration_ms,
                             parent_corr_id=parent_corr_id,
                             parent_step_id=parent_step_id,
+                            canonical_owner=canonical,
                         )
                     except Exception as exc:
                         log_telemetry_warning("Failed to finalize requests telemetry", exc)

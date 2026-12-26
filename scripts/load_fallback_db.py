@@ -102,6 +102,8 @@ def load_fallback_db(target_db: Path, backup_db: Path) -> tuple[int, int]:
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute("DELETE FROM events")
+            conn.execute("DELETE FROM node_transitions")
+            conn.execute("DELETE FROM tool_starts")
             conn.execute("DELETE FROM run_hooks")
             conn.execute("DELETE FROM runs")
             conn.execute(

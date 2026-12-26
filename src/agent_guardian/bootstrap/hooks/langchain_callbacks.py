@@ -1,4 +1,7 @@
-"""Spike I-03 verification and idempotent LangChain BaseTool.invoke/ainvoke interception hook."""
+"""Spike I-03 verification and idempotent LangChain BaseTool.invoke/ainvoke interception hook.
+
+SRS references: REQ-1.3, REQ-3.2, REQ-3.4, REQ-4.1, REQ-6.4, Issue I-03.
+"""
 
 from __future__ import annotations
 
@@ -40,6 +43,8 @@ _FALLBACK_STEP = 0
 # TODO(M3): Stage 11 wires GUARDIAN_MAX_OUTPUT_CHARS to policy max_comparison_output_chars.
 DEFAULT_MAX_OUTPUT_CHARS = 500
 _MAX_OUTPUT_SAMPLE_LEN = DEFAULT_MAX_OUTPUT_CHARS
+
+_IDEMPOTENCY_KEYS = ("idempotency_key", "idempotency-key", "x_idempotency_key", "x-idempotency-key")
 
 
 def parse_max_output_chars(
@@ -85,6 +90,14 @@ def _allocate_step_id(worker: Any, parent_step_id: str | None) -> str:
     return _fallback_next_step_id()
 
 
+def _worker_protocol_version(worker: Any) -> str:
+    """Return '1.1' when worker selects v1.1, defaulting to '1.0' so v1.0 output stays unchanged."""
+    ver = getattr(worker, "protocol_version", None)
+    if isinstance(ver, str) and ver in {"1.0", "1.1"}:
+        return ver
+    return "1.0"
+
+
 def _sanitize_json_value(value: Any) -> Any:
     """Ensure arguments dict values are always JSON-serializable."""
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -101,17 +114,52 @@ def _sanitize_json_value(value: Any) -> Any:
 
 
 def normalize_tool_arguments(tool_input: Any) -> dict[str, Any]:
-    """Normalize arbitrary BaseTool.invoke input into a JSON-safe dictionary."""
+    """Normalize BaseTool.invoke input (including LangGraph ToolNode ToolCall dicts) into a JSON-safe dict."""
     if isinstance(tool_input, dict):
+        if tool_input.get("type") == "tool_call" and isinstance(tool_input.get("args"), dict):
+            return {str(k): _sanitize_json_value(v) for k, v in tool_input["args"].items()}
         return {str(k): _sanitize_json_value(v) for k, v in tool_input.items()}
     if tool_input is None:
         return {}
     return {"input": _sanitize_json_value(tool_input)}
 
 
+def _extract_idempotency_key(arguments: dict[str, Any], config: Any = None) -> str | None:
+    """Extract optional non-empty idempotency_key from tool arguments or RunnableConfig metadata (REQ-3.2)."""
+    sources: list[dict[str, Any]] = [arguments]
+    if isinstance(config, dict):
+        meta = config.get("metadata")
+        if isinstance(meta, dict):
+            sources.append(meta)
+        configurable = config.get("configurable")
+        if isinstance(configurable, dict):
+            sources.append(configurable)
+
+    for mapping in sources:
+        for k, v in mapping.items():
+            if str(k).strip().lower() in _IDEMPOTENCY_KEYS and v is not None and not isinstance(v, bool):
+                text = str(v).strip()
+                if text:
+                    return text
+    return None
+
+
+def _resolve_tool_name(tool_instance: Any) -> str:
+    raw_name = getattr(tool_instance, "name", None) or tool_instance.__class__.__name__
+    return str(raw_name).strip() or "unknown_tool"
+
+
 def _format_output_sample(output: Any) -> str:
     if output is None:
         return ""
+    # Unwrap ToolMessage.content returned when ToolNode passes a ToolCall dict into BaseTool.invoke
+    if not isinstance(output, (str, bytes, dict, list, tuple)) and hasattr(output, "content"):
+        try:
+            content = getattr(output, "content")
+            if content is not None:
+                output = content
+        except Exception:
+            pass
     if isinstance(output, str):
         text = output
     else:
@@ -125,6 +173,8 @@ def _format_output_sample(output: Any) -> str:
 def _build_and_dispatch(
     worker: Any,
     *,
+    event_type: str,
+    protocol_version: str,
     payload: dict[str, Any],
     step_id: str,
     correlation_id: str,
@@ -135,7 +185,7 @@ def _build_and_dispatch(
 
     if hasattr(worker, "build_envelope") and callable(worker.build_envelope):
         envelope = worker.build_envelope(
-            event_type="TOOL_EXECUTION",
+            event_type=event_type,
             payload=payload,
             step_id=step_id,
             correlation_id=correlation_id,
@@ -149,14 +199,14 @@ def _build_and_dispatch(
             else _fallback_next_seq()
         )
         envelope = {
-            "protocol_version": "1.0",
+            "protocol_version": protocol_version,
             "message_id": str(uuid.uuid4()),
             "run_id": str(run_id),
             "step_id": step_id,
             "correlation_id": correlation_id,
             "parent_correlation_id": parent_correlation_id,
             "seq": seq,
-            "event_type": "TOOL_EXECUTION",
+            "event_type": event_type,
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "payload": payload,
         }
@@ -172,6 +222,44 @@ def _build_and_dispatch(
 
 
 @safe_telemetry
+def _emit_tool_start_telemetry(
+    worker: Any,
+    *,
+    protocol_version: str,
+    operation_id: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    started_at: str,
+    idempotency_key: str | None,
+    step_id: str,
+    correlation_id: str,
+    parent_corr_id: str | None,
+) -> None:
+    """Emit pre-execution TOOL_START under protocol v1.1 (REQ-3.2)."""
+    if worker is None or protocol_version == "1.0":
+        return
+
+    payload: dict[str, Any] = {
+        "operation_id": operation_id,
+        "tool_name": tool_name,
+        "provider": "langchain",
+        "arguments": arguments,
+        "started_at": started_at,
+        "idempotency_key": idempotency_key,
+        "is_transport_detail": False,
+    }
+    _build_and_dispatch(
+        worker,
+        event_type="TOOL_START",
+        protocol_version=protocol_version,
+        payload=payload,
+        step_id=step_id,
+        correlation_id=correlation_id,
+        parent_correlation_id=parent_corr_id,
+    )
+
+
+@safe_telemetry
 def _emit_tool_telemetry(
     tool_instance: Any,
     tool_input: Any,
@@ -181,26 +269,38 @@ def _emit_tool_telemetry(
     step_id: str,
     correlation_id: str,
     parent_corr_id: str | None,
+    *,
+    worker: Any = None,
+    protocol_version: str | None = None,
+    normalized_args: dict[str, Any] | None = None,
+    operation_id: str | None = None,
+    idempotency_key: str | None = None,
 ) -> None:
-    worker = _ACTIVE_WORKER
-    if worker is None:
+    target_worker = _ACTIVE_WORKER if worker is None else worker
+    if target_worker is None:
         return
 
-    raw_name = getattr(tool_instance, "name", None) or tool_instance.__class__.__name__
-    tool_name = str(raw_name).strip() or "unknown_tool"
+    proto_ver = _worker_protocol_version(target_worker) if protocol_version is None else protocol_version
+    tool_name = _resolve_tool_name(tool_instance)
+    args_dict = normalized_args if normalized_args is not None else normalize_tool_arguments(tool_input)
 
     payload: dict[str, Any] = {
         "tool_name": tool_name,
         "provider": "langchain",
-        "arguments": normalize_tool_arguments(tool_input),
+        "arguments": args_dict,
         "output_sample": output_sample,
         "status": status,
         "duration_ms": max(0, int(duration_ms)),
         "is_transport_detail": False,
     }
+    if proto_ver != "1.0":
+        payload["operation_id"] = operation_id
+        payload["idempotency_key"] = idempotency_key
 
     _build_and_dispatch(
-        worker,
+        target_worker,
+        event_type="TOOL_EXECUTION",
+        protocol_version=proto_ver,
         payload=payload,
         step_id=step_id,
         correlation_id=correlation_id,
@@ -225,7 +325,7 @@ def install_langchain_hook(
     worker: Any = None,
     max_output_chars: int | str | None = None,
 ) -> HookStatus:
-    """Part B: Idempotently patch BaseTool.invoke and BaseTool.ainvoke (REQ-1.3)."""
+    """Part B: Idempotently patch BaseTool.invoke and BaseTool.ainvoke (REQ-1.3, REQ-3.2)."""
     global _IS_PATCHED, _ORIGINAL_INVOKE, _ORIGINAL_AINVOKE, _ACTIVE_WORKER, _MAX_OUTPUT_SAMPLE_LEN
 
     raw_bound = (
@@ -305,19 +405,44 @@ def install_langchain_hook(
                 config: Any = None,
                 **kwargs: Any,
             ) -> Any:
+                worker_ref = _ACTIVE_WORKER
+                proto_ver = _worker_protocol_version(worker_ref)
                 try:
-                    worker_ref = _ACTIVE_WORKER
                     parent_corr_id = current_correlation_id.get()
                     parent_step_id = current_step_id.get()
                     corr_id = str(uuid.uuid4())
+                    operation_id = f"op-{uuid.uuid4().hex}"
                     step_id = _allocate_step_id(worker_ref, parent_step_id)
+                    normalized_args = normalize_tool_arguments(input)
+                    idem_key = _extract_idempotency_key(normalized_args, config)
+                    tool_name = _resolve_tool_name(self)
+                    started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                     start_time = time.perf_counter()
                 except Exception as exc:
                     log_telemetry_warning("Failed to initialize sync tool telemetry", exc)
                     parent_corr_id = None
                     corr_id = str(uuid.uuid4())
+                    operation_id = f"op-{uuid.uuid4().hex}"
                     step_id = "step-1"
+                    normalized_args = {}
+                    idem_key = None
+                    tool_name = "unknown_tool"
+                    started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                     start_time = 0.0
+
+                if proto_ver != "1.0":
+                    _emit_tool_start_telemetry(
+                        worker_ref,
+                        protocol_version=proto_ver,
+                        operation_id=operation_id,
+                        tool_name=tool_name,
+                        arguments=normalized_args,
+                        started_at=started_at,
+                        idempotency_key=idem_key,
+                        step_id=step_id,
+                        correlation_id=corr_id,
+                        parent_corr_id=parent_corr_id,
+                    )
 
                 status = "ERROR"
                 output_sample = ""
@@ -348,6 +473,11 @@ def install_langchain_hook(
                             step_id,
                             corr_id,
                             parent_corr_id,
+                            worker=worker_ref,
+                            protocol_version=proto_ver,
+                            normalized_args=normalized_args,
+                            operation_id=operation_id,
+                            idempotency_key=idem_key,
                         )
                     except Exception as exc:
                         log_telemetry_warning("Failed to finalize sync tool telemetry", exc)
@@ -359,19 +489,44 @@ def install_langchain_hook(
                 config: Any = None,
                 **kwargs: Any,
             ) -> Any:
+                worker_ref = _ACTIVE_WORKER
+                proto_ver = _worker_protocol_version(worker_ref)
                 try:
-                    worker_ref = _ACTIVE_WORKER
                     parent_corr_id = current_correlation_id.get()
                     parent_step_id = current_step_id.get()
                     corr_id = str(uuid.uuid4())
+                    operation_id = f"op-{uuid.uuid4().hex}"
                     step_id = _allocate_step_id(worker_ref, parent_step_id)
+                    normalized_args = normalize_tool_arguments(input)
+                    idem_key = _extract_idempotency_key(normalized_args, config)
+                    tool_name = _resolve_tool_name(self)
+                    started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                     start_time = time.perf_counter()
                 except Exception as exc:
                     log_telemetry_warning("Failed to initialize async tool telemetry", exc)
                     parent_corr_id = None
                     corr_id = str(uuid.uuid4())
+                    operation_id = f"op-{uuid.uuid4().hex}"
                     step_id = "step-1"
+                    normalized_args = {}
+                    idem_key = None
+                    tool_name = "unknown_tool"
+                    started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                     start_time = 0.0
+
+                if proto_ver != "1.0":
+                    _emit_tool_start_telemetry(
+                        worker_ref,
+                        protocol_version=proto_ver,
+                        operation_id=operation_id,
+                        tool_name=tool_name,
+                        arguments=normalized_args,
+                        started_at=started_at,
+                        idempotency_key=idem_key,
+                        step_id=step_id,
+                        correlation_id=corr_id,
+                        parent_corr_id=parent_corr_id,
+                    )
 
                 status = "ERROR"
                 output_sample = ""
@@ -402,6 +557,11 @@ def install_langchain_hook(
                             step_id,
                             corr_id,
                             parent_corr_id,
+                            worker=worker_ref,
+                            protocol_version=proto_ver,
+                            normalized_args=normalized_args,
+                            operation_id=operation_id,
+                            idempotency_key=idem_key,
                         )
                     except Exception as exc:
                         log_telemetry_warning("Failed to finalize async tool telemetry", exc)
@@ -443,56 +603,10 @@ def install_langgraph_hook(
     *,
     langchain_status: HookStatus | None = None,
 ) -> HookStatus:
-    """Report LangGraph adapter availability for Level 2 supervision (REQ-1.3, SRS 2.1).
+    """Backward-compatible wrapper delegating to the pinned Stage 8 LangGraph adapter."""
+    from agent_guardian.bootstrap.hooks.langgraph_adapter import install_langgraph_adapter
 
-    # TODO(Stage 8): replace with pinned LangGraph version check and native node-transition hook (REQ-3.1, REQ-3.5, I-03).
-    """
-    try:
-        import langgraph
-    except ModuleNotFoundError as exc:
-        if is_missing_module_error(exc, "langgraph"):
-            return HookStatus(
-                hook_name="langgraph",
-                library="langgraph",
-                detected_version=None,
-                state=HOOK_STATE_SKIPPED,
-                reason="langgraph not installed",
-            )
-        log_telemetry_warning("langgraph import failed; marking LangGraph adapter FAILED", exc)
-        return HookStatus(
-            hook_name="langgraph",
-            library="langgraph",
-            detected_version=detect_package_version("langgraph"),
-            state=HOOK_STATE_FAILED,
-            reason=f"{type(exc).__name__}: {exc}",
-        )
-    except Exception as exc:
-        log_telemetry_warning("langgraph import failed; marking LangGraph adapter FAILED", exc)
-        return HookStatus(
-            hook_name="langgraph",
-            library="langgraph",
-            detected_version=detect_package_version("langgraph"),
-            state=HOOK_STATE_FAILED,
-            reason=f"{type(exc).__name__}: {exc}",
-        )
-
-    detected_ver = detect_package_version("langgraph", langgraph)
-    lc_status = langchain_status if langchain_status is not None else install_langchain_hook(worker)
-    if lc_status.state != HOOK_STATE_ACTIVE:
-        return HookStatus(
-            hook_name="langgraph",
-            library="langgraph",
-            detected_version=detected_ver,
-            state=HOOK_STATE_FAILED,
-            reason=f"BaseTool boundary hook unavailable ({lc_status.reason or lc_status.state})",
-        )
-    return HookStatus(
-        hook_name="langgraph",
-        library="langgraph",
-        detected_version=detected_ver,
-        state=HOOK_STATE_ACTIVE,
-        reason=None,
-    )
+    return install_langgraph_adapter(worker, langchain_status=langchain_status)
 
 
 def uninstall_langchain_hook() -> None:

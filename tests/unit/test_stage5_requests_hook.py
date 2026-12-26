@@ -242,12 +242,17 @@ def test_requests_nested_inside_langchain_tool_propagates_parent_context():
     out = fetch_via_requests.invoke({"topic": "guardian"})
     assert "doc-1" in out
 
-    assert len(worker.messages) == 2
+    # Under protocol v1.1, BaseTool emits TOOL_START + nested LLM_CALL + TOOL_EXECUTION (Stage 8 REQ-3.2).
+    assert len(worker.messages) == 3
     for msg in worker.messages:
         assert validate_worker_message(msg) == []
 
+    start_msg = next(m for m in worker.messages if m["event_type"] == "TOOL_START")
     req_msg = next(m for m in worker.messages if m["event_type"] == "LLM_CALL")
     tool_msg = next(m for m in worker.messages if m["event_type"] == "TOOL_EXECUTION")
+
+    assert start_msg["correlation_id"] == tool_msg["correlation_id"]
+    assert start_msg["payload"]["operation_id"] == tool_msg["payload"]["operation_id"]
 
     assert tool_msg["step_id"] == "step-1"
     assert req_msg["step_id"] == "step-1"

@@ -10,7 +10,12 @@ import time
 from typing import Any
 import uuid
 
-from agent_guardian.bootstrap.context import current_correlation_id, current_step_id
+from agent_guardian.bootstrap.context import (
+    OWNER_HTTP,
+    current_correlation_id,
+    current_step_id,
+    is_canonical_owner,
+)
 from agent_guardian.bootstrap.hook_report import (
     HOOK_STATE_ACTIVE,
     HOOK_STATE_FAILED,
@@ -150,7 +155,7 @@ def _extract_request_details(request: Any) -> tuple[str, str, str]:
 
 
 def _allocate_step_id(worker: Any, parent_step_id: str | None, is_transport_detail: bool) -> str:
-    if is_transport_detail and parent_step_id:
+    if parent_step_id:
         return parent_step_id
     if worker is not None and hasattr(worker, "next_step_id") and callable(worker.next_step_id):
         return str(worker.next_step_id())
@@ -283,6 +288,7 @@ def _emit_httpx_telemetry(
     http_status: int | None = None,
     error_class: str | None = None,
     retry_after: str | None = None,
+    canonical_owner: bool | None = None,
     worker: Any = None,
 ) -> None:
     target_worker = _ACTIVE_WORKER if worker is None else worker
@@ -291,7 +297,11 @@ def _emit_httpx_telemetry(
 
     proto_ver = _worker_protocol_version(target_worker)
     method, host, path = _extract_request_details(request)
-    is_transport_detail = parent_corr_id is not None
+    if canonical_owner is None:
+        resolved_canonical = parent_corr_id is None
+    else:
+        resolved_canonical = bool(canonical_owner)
+    is_transport_detail = not resolved_canonical
     step_id = _allocate_step_id(target_worker, parent_step_id, is_transport_detail)
     resolved_corr_id = correlation_id if correlation_id else str(uuid.uuid4())
 
@@ -309,8 +319,9 @@ def _emit_httpx_telemetry(
         "is_transport_detail": is_transport_detail,
     }
     if proto_ver != "1.0":
-        # REQ-2.1, REQ-7.1, REQ-8.5: enrich v1.1 HTTPX LLM_CALL without altering v1.0 output.
+        # REQ-2.1, REQ-2.2, REQ-2.3, REQ-7.1, REQ-8.5: enrich v1.1 HTTPX LLM_CALL and record canonical ownership.
         payload["transport"] = "httpx"
+        payload["canonical_owner"] = resolved_canonical
         payload["http_status"] = http_status
         payload["error_class"] = error_class
         payload["retry_after"] = retry_after
@@ -322,7 +333,7 @@ def _emit_httpx_telemetry(
         payload=payload,
         step_id=step_id,
         correlation_id=resolved_corr_id,
-        parent_correlation_id=parent_corr_id if is_transport_detail else None,
+        parent_correlation_id=parent_corr_id,
     )
 
 
@@ -345,12 +356,14 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
         try:
             parent_corr_id = current_correlation_id.get()
             parent_step_id = current_step_id.get()
+            canonical = is_canonical_owner(OWNER_HTTP)
             start_time = time.perf_counter()
             _record_inflight_start(worker, correlation_id, start_time, request)
         except Exception as exc:
             log_telemetry_warning("Failed to initialize httpx sync telemetry", exc)
             parent_corr_id = None
             parent_step_id = None
+            canonical = True
             start_time = 0.0
 
         status = "ERROR"
@@ -396,6 +409,7 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
                     http_status=http_status,
                     error_class=error_class,
                     retry_after=retry_after,
+                    canonical_owner=canonical,
                     worker=worker,
                 )
             except Exception as exc:
@@ -408,12 +422,14 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
         try:
             parent_corr_id = current_correlation_id.get()
             parent_step_id = current_step_id.get()
+            canonical = is_canonical_owner(OWNER_HTTP)
             start_time = time.perf_counter()
             _record_inflight_start(worker, correlation_id, start_time, request)
         except Exception as exc:
             log_telemetry_warning("Failed to initialize httpx async telemetry", exc)
             parent_corr_id = None
             parent_step_id = None
+            canonical = True
             start_time = 0.0
 
         status = "ERROR"
@@ -459,6 +475,7 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
                     http_status=http_status,
                     error_class=error_class,
                     retry_after=retry_after,
+                    canonical_owner=canonical,
                     worker=worker,
                 )
             except Exception as exc:

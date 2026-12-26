@@ -84,24 +84,58 @@ def test_cli_launches_demo_agent_end_to_end(tmp_path: Path, local_demo_servers, 
             "SELECT * FROM events WHERE run_id = ? ORDER BY seq ASC",
             ("run-integration-demo",),
         ).fetchall()
+        node_transitions = conn.execute(
+            "SELECT * FROM node_transitions WHERE run_id = ? ORDER BY seq ASC",
+            ("run-integration-demo",),
+        ).fetchall()
+        tool_starts = conn.execute(
+            "SELECT * FROM tool_starts WHERE run_id = ? ORDER BY seq ASC",
+            ("run-integration-demo",),
+        ).fetchall()
 
-    assert len(events) == 3
+    # Step 1: 1 canonical SDK LLM_CALL + 1 nested HTTPX transport detail; Step 2: 1 TOOL_EXECUTION + 1 nested HTTPX transport detail
+    assert len(events) == 4
+    assert [(r["node_name"], r["phase"]) for r in node_transitions] == [
+        ("think", "enter"),
+        ("think", "exit"),
+        ("search", "enter"),
+        ("search", "exit"),
+        (None, "graph_end"),
+    ]
+    assert len(tool_starts) == 1
+    assert "[REDACTED]" in tool_starts[0]["arguments_preview"]
+    assert "sk-secret-integration-key" not in tool_starts[0]["arguments_preview"]
+
+    think_node_corr = node_transitions[0]["correlation_id"]
+    search_node_corr = node_transitions[2]["correlation_id"]
 
     top_llm = next(e for e in events if e["event_type"] == "LLM_CALL" and e["is_transport_detail"] == 0)
-    nested_http = next(e for e in events if e["event_type"] == "LLM_CALL" and e["is_transport_detail"] == 1)
+    llm_transport = next(
+        e for e in events if e["event_type"] == "LLM_CALL" and e["is_transport_detail"] == 1 and e["step_id"] == "step-1"
+    )
     tool_exec = next(e for e in events if e["event_type"] == "TOOL_EXECUTION")
+    nested_http = next(
+        e for e in events if e["event_type"] == "LLM_CALL" and e["is_transport_detail"] == 1 and e["step_id"] == "step-2"
+    )
 
-    # Step 1: top-level LLM call
+    # Step 1: canonical OpenAI SDK LLM call parented under 'think' node + correlated HTTPX transport detail (REQ-2.2, REQ-2.3, REQ-3.1)
     assert top_llm["step_id"] == "step-1"
-    assert top_llm["parent_correlation_id"] is None
-    assert top_llm["arguments_preview"] == f"POST 127.0.0.1:{local_demo_servers['llm_port']} /v1/chat/completions"
+    assert top_llm["provider"] == "sdk:openai"
+    assert top_llm["parent_correlation_id"] == think_node_corr
     assert top_llm["status"] == "SUCCESS"
 
-    # Step 2: tool execution + nested HTTP transport detail share step-2 and correlation link
+    assert llm_transport["step_id"] == "step-1"
+    assert llm_transport["parent_correlation_id"] == top_llm["correlation_id"]
+    assert llm_transport["arguments_preview"] == f"POST 127.0.0.1:{local_demo_servers['llm_port']} /v1/chat/completions"
+    assert llm_transport["status"] == "SUCCESS"
+
+    # Step 2: tool execution parented under 'search' node + nested HTTP transport detail share step-2 and correlation link
     assert tool_exec["step_id"] == "step-2"
     assert tool_exec["tool_name"] == "search_database"
     assert tool_exec["provider"] == "langchain"
-    assert tool_exec["parent_correlation_id"] is None
+    assert tool_exec["parent_correlation_id"] == search_node_corr
+    assert tool_starts[0]["correlation_id"] == tool_exec["correlation_id"]
+    assert tool_starts[0]["parent_correlation_id"] == search_node_corr
     assert tool_exec["status"] == "SUCCESS"
     assert "[REDACTED]" in tool_exec["arguments_preview"]
     assert "sk-secret-integration-key" not in tool_exec["arguments_preview"]

@@ -237,7 +237,7 @@ def test_demo_agent_integration_reports_full_level_2_and_stores_hooks(tmp_path: 
         err = capsys.readouterr().err
         assert (
             "[Agent Guardian] Coverage: FULL Level 2 hooks: "
-            "httpx=ACTIVE, requests=ACTIVE, langchain=ACTIVE, langgraph=ACTIVE"
+            "httpx=ACTIVE, requests=ACTIVE, openai=ACTIVE, langchain=ACTIVE, langgraph=ACTIVE"
         ) in err
 
         with sqlite3.connect(db_file) as conn:
@@ -249,10 +249,11 @@ def test_demo_agent_integration_reports_full_level_2_and_stores_hooks(tmp_path: 
             ).fetchall()
 
         assert run_row == (2, "FULL", 0)
-        assert len(hook_rows) == 4
+        assert len(hook_rows) == 5
         by_name = {r[0]: r for r in hook_rows}
         assert by_name["httpx"][3] == "ACTIVE" and by_name["httpx"][2] is not None
         assert by_name["requests"][3] == "ACTIVE" and by_name["requests"][2] is not None
+        assert by_name["openai"][3] == "ACTIVE" and by_name["openai"][2] is not None
         assert by_name["langchain"][3] == "ACTIVE" and by_name["langchain"][2] is not None
         assert by_name["langgraph"][3] == "ACTIVE" and by_name["langgraph"][2] is not None
     finally:

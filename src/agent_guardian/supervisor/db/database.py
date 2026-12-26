@@ -5,6 +5,9 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from agent_guardian.supervisor.normaliser.hashing import canonical_hash, make_arguments_preview
+from agent_guardian.supervisor.normaliser.redaction import redact
+
 SCHEMA_FILE = Path(__file__).resolve().parent / "schema.sql"
 
 
@@ -174,6 +177,67 @@ def update_run(conn: sqlite3.Connection, msg: dict[str, Any]) -> None:
                     item.get("reason"),
                 ),
             )
+    elif event_type == "NODE_TRANSITION":
+        # INTEGRATION(M1->M2): persist v1.1 LangGraph node/graph transitions without raw state (REQ-3.1, REQ-6.5, REQ-9.4).
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO node_transitions (
+                message_id, run_id, step_id, correlation_id, parent_correlation_id, seq, timestamp,
+                graph_run_id, node_name, phase, state_hash, duration_ms, status, thread_id, checkpoint_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                msg["message_id"],
+                run_id,
+                msg["step_id"],
+                msg["correlation_id"],
+                msg.get("parent_correlation_id"),
+                msg["seq"],
+                timestamp,
+                payload["graph_run_id"],
+                payload.get("node_name"),
+                payload["phase"],
+                payload.get("state_hash"),
+                payload.get("duration_ms"),
+                payload.get("status"),
+                payload.get("thread_id"),
+                payload.get("checkpoint_id"),
+            ),
+        )
+    elif event_type == "TOOL_START":
+        # INTEGRATION(M1->M2): persist redacted v1.1 pre-execution tool start boundary (REQ-3.2, REQ-4.2).
+        redacted_args = redact(payload.get("arguments", {}))
+        args_preview = make_arguments_preview(redacted_args, "TOOL_EXECUTION")
+        args_hash = canonical_hash(redacted_args)
+        idem_key = payload.get("idempotency_key")
+        idem_hash = canonical_hash(idem_key) if idem_key is not None else None
+        is_transport = 1 if payload.get("is_transport_detail") else 0
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO tool_starts (
+                message_id, run_id, step_id, correlation_id, parent_correlation_id, seq, timestamp,
+                operation_id, tool_name, provider, arguments_preview, arguments_hash,
+                started_at, idempotency_key_hash, is_transport_detail
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                msg["message_id"],
+                run_id,
+                msg["step_id"],
+                msg["correlation_id"],
+                msg.get("parent_correlation_id"),
+                msg["seq"],
+                timestamp,
+                payload["operation_id"],
+                payload["tool_name"],
+                payload["provider"],
+                args_preview,
+                args_hash,
+                payload.get("started_at"),
+                idem_hash,
+                is_transport,
+            ),
+        )
     elif event_type == "RUN_END":
         # INTEGRATION(M1->M2): persist integer RUN_END exit_status and late unsupported_transports via single Supervisor DB writer (REQ-1.5, REQ-1.8, REQ-4.3).
         raw_exit = payload.get("exit_status")

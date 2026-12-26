@@ -151,9 +151,10 @@ def _bootstrap() -> None:
         from agent_guardian.bootstrap.hooks.langchain_callbacks import (
             DEFAULT_MAX_OUTPUT_CHARS,
             install_langchain_hook,
-            install_langgraph_hook,
             parse_max_output_chars,
         )
+        from agent_guardian.bootstrap.hooks.langgraph_adapter import install_langgraph_adapter
+        from agent_guardian.bootstrap.hooks.openai_hook import install_openai_hook
         from agent_guardian.bootstrap.hooks.requests_hook import install_requests_hook
         from agent_guardian.bootstrap.sender import (
             DEFAULT_CONNECT_TIMEOUT_SEC,
@@ -193,9 +194,16 @@ def _bootstrap() -> None:
 
         httpx_status = install_httpx_hook(worker)
         requests_status = install_requests_hook(worker)
+        openai_status = install_openai_hook(worker, max_output_chars=max_output_chars)
         lc_status = install_langchain_hook(worker, max_output_chars=max_output_chars)
-        lg_status = install_langgraph_hook(worker, langchain_status=lc_status)
-        _BOOTSTRAP_HOOK_STATUSES[:] = [httpx_status, requests_status, lc_status, lg_status]
+        lg_status = install_langgraph_adapter(worker, langchain_status=lc_status)
+        _BOOTSTRAP_HOOK_STATUSES[:] = [
+            httpx_status,
+            requests_status,
+            openai_status,
+            lc_status,
+            lg_status,
+        ]
         _ACTIVE_WORKER = worker
     except Exception as exc:
         _log_bootstrap_warning("Bootstrap initialization failed", exc)

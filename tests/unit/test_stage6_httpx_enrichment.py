@@ -48,6 +48,19 @@ class _StubHttpxWorker:
         self.messages.append(message)
 
 
+def _drain_until_run_end(received: queue.Queue[bytes], timeout: float = 2.0) -> list[dict[str, Any]]:
+    """Drain framed messages from IngestServer queue until RUN_END arrives (bounded)."""
+    delivered: list[dict[str, Any]] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        while not received.empty():
+            delivered.append(json.loads(received.get_nowait().decode("utf-8")))
+        if any(m.get("event_type") == "RUN_END" for m in delivered):
+            break
+        time.sleep(0.01)
+    return delivered
+
+
 @pytest.fixture(autouse=True)
 def _clean_httpx():
     uninstall_httpx_hook()
@@ -269,10 +282,7 @@ def test_heartbeat_v1_1_exposes_inflight_request_during_slow_mock_transport():
         assert hb_after["payload"]["oldest_inflight_ms"] is None
 
         worker.shutdown(exit_status=0)
-
-        delivered: list[dict[str, Any]] = []
-        while not received.empty():
-            delivered.append(json.loads(received.get_nowait().decode("utf-8")))
+        delivered = _drain_until_run_end(received)
 
         for msg in delivered:
             assert validate_worker_message(msg) == []
@@ -375,10 +385,7 @@ def test_protocol_v1_0_llm_call_and_heartbeat_outputs_remain_identical():
         assert validate_worker_message(hb_v10) == []
 
         worker_v10.shutdown(exit_status=0)
-
-        delivered: list[dict[str, Any]] = []
-        while not received.empty():
-            delivered.append(json.loads(received.get_nowait().decode("utf-8")))
+        delivered = _drain_until_run_end(received)
 
         llm_msgs = [m for m in delivered if m["event_type"] == "LLM_CALL"]
         assert len(llm_msgs) == 1

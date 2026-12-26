@@ -226,6 +226,14 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
             check_conn.close()
 
         demo_top_llm = [e for e in demo_events if e["event_type"] == "LLM_CALL" and e["is_transport_detail"] == 0]
+        demo_llm_transports = [
+            e
+            for e in demo_events
+            if e["event_type"] == "LLM_CALL"
+            and e["is_transport_detail"] == 1
+            and demo_top_llm
+            and e["parent_correlation_id"] == demo_top_llm[0]["correlation_id"]
+        ]
         demo_tools = [e for e in demo_events if e["event_type"] == "TOOL_EXECUTION" and e["is_transport_detail"] == 0]
         demo_flags = [flag for e in demo_events for flag in json.loads(e["detection_flags"])]
 
@@ -239,13 +247,15 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
 
         expected_llm_preview = f"POST 127.0.0.1:{llm_port} /v1/chat/completions"
         record(
-            "demo_agent has top-level LLM_CALL (with host:port), TOOL_EXECUTION, real heartbeat, and 0 EXACT_LOOP flags",
-            len(demo_top_llm) >= 1
-            and demo_top_llm[0]["arguments_preview"] == expected_llm_preview
+            "demo_agent has canonical SDK LLM_CALL, correlated host:port HTTP transport detail, TOOL_EXECUTION, real heartbeat, and 0 EXACT_LOOP flags",
+            len(demo_top_llm) == 1
+            and demo_top_llm[0]["provider"] == "sdk:openai"
+            and len(demo_llm_transports) == 1
+            and demo_llm_transports[0]["arguments_preview"] == expected_llm_preview
             and len(demo_tools) >= 1
             and heartbeat_recorded
             and len(demo_flags) == 0,
-            f"llm={len(demo_top_llm)}, preview={demo_top_llm[0]['arguments_preview'] if demo_top_llm else None}, tools={len(demo_tools)}, {hb_detail}, flags={demo_flags}",
+            f"llm={len(demo_top_llm)}, transports={len(demo_llm_transports)}, tools={len(demo_tools)}, {hb_detail}, flags={demo_flags}",
         )
 
         search_tool = next((e for e in demo_tools if e["tool_name"] == "search_database"), None)
@@ -291,7 +301,7 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
 
             demo_stream_events, demo_stream_raw = _read_sse_events(
                 f"{backend_base_url}/api/stream?run_id={demo_run_id}&backfill=200",
-                expected_min=3,
+                expected_min=4,
             )
             demo_sse_search = next(
                 (e for e in demo_stream_events if e.get("tool_name") == "search_database"),
@@ -299,7 +309,7 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
             )
             record(
                 "GET /api/stream (demo_agent) shows [REDACTED] and never leaks sentinel key",
-                len(demo_stream_events) >= 3
+                len(demo_stream_events) >= 4
                 and demo_sse_search is not None
                 and "[REDACTED]" in str(demo_sse_search.get("arguments_preview", ""))
                 and SENTINEL_API_KEY not in demo_stream_raw,
@@ -325,11 +335,11 @@ def run_smoke_suite(tmp_dir: Path | None = None) -> tuple[bool, list[tuple[str, 
 
             all_stream_events, all_stream_raw = _read_sse_events(
                 f"{backend_base_url}/api/stream?backfill=200",
-                expected_min=9,
+                expected_min=10,
             )
             record(
                 "GET /api/stream (unfiltered) streams all events and never leaks sentinel key",
-                len(all_stream_events) >= 9 and SENTINEL_API_KEY not in all_stream_raw,
+                len(all_stream_events) >= 10 and SENTINEL_API_KEY not in all_stream_raw,
                 f"all_sse_count={len(all_stream_events)}",
             )
     finally:

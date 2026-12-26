@@ -12,7 +12,7 @@ dependencies = [
 
 [project.optional-dependencies]
 demo = [
-    "langgraph>=0.2.0",
+    "langgraph>=1.0.0,<2.0.0",
     "openai>=1.0.0",
     "langchain-core>=0.2.0",
 ]
