@@ -104,16 +104,17 @@ class Worker:
         if hasattr(self.sender, "set_protocol_version") and callable(self.sender.set_protocol_version):
             self.sender.set_protocol_version(self.protocol_version)
 
-        resolved_dir_port = (
-            int(directive_port)
-            if directive_port is not None and str(directive_port).strip() != ""
-            else self.port
+        has_explicit_directive_port = (
+            directive_port is not None and str(directive_port).strip() != ""
         )
+        resolved_dir_port = int(directive_port) if has_explicit_directive_port else self.port
         self.directive_timeout = parse_directive_timeout(
             directive_timeout,
             default=DEFAULT_DIRECTIVE_TIMEOUT_SEC,
         )
         self.supervisor_loss_policy = normalize_loss_policy(supervisor_loss_policy)
+        # TODO(M4): Enable directive_client on self.port by default once M4's main Supervisor
+        # serves bidirectional HELLO_ACK frames alongside one-way telemetry ingestion.
         self.directive_client = (
             directive_client
             if directive_client is not None
@@ -125,6 +126,7 @@ class Worker:
                 default_timeout=self.directive_timeout,
                 supervisor_loss_policy=self.supervisor_loss_policy,
                 on_version_negotiated=self.set_protocol_version,
+                enabled=has_explicit_directive_port,
             )
         )
 
@@ -252,6 +254,18 @@ class Worker:
             )
         self.sender.enqueue(envelope)
         return envelope
+
+    def flush_telemetry_sync(self, timeout: float = 0.5) -> bool:
+        """Bounded non-destructive drain of queued telemetry before mutating/gated tools (REQ-5.11)."""
+        if hasattr(self.sender, "wait_until_drained") and callable(self.sender.wait_until_drained):
+            return bool(self.sender.wait_until_drained(timeout=timeout))
+        return True
+
+    async def flush_telemetry_async(self, timeout: float = 0.5) -> bool:
+        """Async bounded non-destructive drain of queued telemetry before mutating/gated tools (REQ-2.6, REQ-5.11)."""
+        if hasattr(self.sender, "wait_until_drained_async") and callable(self.sender.wait_until_drained_async):
+            return bool(await self.sender.wait_until_drained_async(timeout=timeout))
+        return True
 
     @safe_telemetry
     def emit_heartbeat(self) -> dict[str, Any] | None:

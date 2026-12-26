@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import functools
+import json
 import threading
 import time
 from typing import Any
@@ -14,7 +15,19 @@ from agent_guardian.bootstrap.context import (
     OWNER_HTTP,
     current_correlation_id,
     current_step_id,
+    get_current_graph_run_id,
+    get_current_node_name,
     is_canonical_owner,
+)
+from agent_guardian.bootstrap.directive_client import (
+    DEFAULT_MAX_DIRECTIVE_REISSUES,
+    Directive,
+    OP_CLASS_READ_ONLY,
+    clamp_retry_delay_sec,
+    extract_steer_message,
+    get_active_directive_client,
+    is_recoverable_protocol_failure,
+    validate_same_provider_fallback,
 )
 from agent_guardian.bootstrap.hook_report import (
     HOOK_STATE_ACTIVE,
@@ -167,6 +180,81 @@ def _worker_protocol_version(worker: Any) -> str:
     return "1.1"
 
 
+def _read_requests_json_body(request: Any) -> dict[str, Any] | None:
+    try:
+        body = getattr(request, "body", None)
+        if isinstance(body, (bytes, bytearray)):
+            raw_text = body.decode("utf-8")
+        elif isinstance(body, str):
+            raw_text = body
+        else:
+            return None
+        if not raw_text:
+            return None
+        parsed = json.loads(raw_text)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _extract_requests_model(request: Any) -> str | None:
+    body = _read_requests_json_body(request)
+    if body is None:
+        return None
+    val = body.get("model")
+    return str(val).strip() if isinstance(val, str) and val.strip() else None
+
+
+def _apply_requests_directive_rewrite(
+    request: Any,
+    directive: Directive,
+    *,
+    provider: str,
+    host: str,
+    current_model: str | None,
+) -> Any | None:
+    """Clone PreparedRequest with FALLBACK_MODEL or STEER applied, or return None on refusal (REQ-2.5, REQ-7.3)."""
+    body = _read_requests_json_body(request)
+    if body is None:
+        log_telemetry_warning(f"Cannot apply {directive.action} to non-JSON requests body")
+        return None
+
+    if directive.action == "FALLBACK_MODEL":
+        new_model, refusal = validate_same_provider_fallback(
+            parameters=directive.parameters,
+            current_provider=provider,
+            current_host=host,
+            current_base_url=str(getattr(request, "url", "") or ""),
+            current_model=current_model,
+        )
+        if new_model is None:
+            log_telemetry_warning(f"Refused FALLBACK_MODEL directive in requests hook: {refusal}")
+            return None
+        updated_body = {**body, "model": new_model}
+    elif directive.action == "STEER":
+        steer_msg, steer_err = extract_steer_message(directive.parameters)
+        msgs = body.get("messages")
+        if steer_msg is None or not isinstance(msgs, list):
+            log_telemetry_warning(
+                f"Refused STEER directive in requests hook: {steer_err or 'messages list missing'}"
+            )
+            return None
+        updated_body = {**body, "messages": [*msgs, steer_msg]}
+    else:
+        return None
+
+    try:
+        new_bytes = json.dumps(updated_body).encode("utf-8")
+        cloned = request.copy() if hasattr(request, "copy") and callable(request.copy) else request
+        cloned.body = new_bytes
+        if hasattr(cloned, "headers") and cloned.headers is not None:
+            cloned.headers["Content-Length"] = str(len(new_bytes))
+        return cloned
+    except Exception as exc:
+        log_telemetry_warning(f"Failed to construct rewritten requests PreparedRequest for {directive.action}", exc)
+        return None
+
+
 def _build_and_dispatch(
     worker: Any,
     *,
@@ -229,6 +317,7 @@ def _emit_requests_telemetry(
     parent_corr_id: str | None,
     parent_step_id: str | None,
     canonical_owner: bool | None = None,
+    correlation_id: str | None = None,
 ) -> None:
     worker = _ACTIVE_WORKER
     if worker is None:
@@ -242,7 +331,7 @@ def _emit_requests_telemetry(
         resolved_canonical = bool(canonical_owner)
     is_transport_detail = not resolved_canonical
     step_id = _allocate_step_id(worker, parent_step_id, is_transport_detail)
-    correlation_id = str(uuid.uuid4())
+    resolved_corr_id = correlation_id if correlation_id else str(uuid.uuid4())
 
     payload: dict[str, Any] = {
         "tool_name": None,
@@ -270,7 +359,7 @@ def _emit_requests_telemetry(
         protocol_version=proto_ver,
         payload=payload,
         step_id=step_id,
-        correlation_id=correlation_id,
+        correlation_id=resolved_corr_id,
         parent_correlation_id=parent_corr_id,
     )
 
@@ -355,24 +444,107 @@ def install_requests_hook(worker: Any = None) -> HookStatus:
                 http_status: int | None = None
                 error_class: str | None = None
                 retry_after: str | None = None
+                worker_ref = _ACTIVE_WORKER
+                proto_ver = _worker_protocol_version(worker_ref)
+                dc = get_active_directive_client(worker_ref) if (canonical and proto_ver != "1.0") else None
+                corr_id = str(uuid.uuid4())
+                active_request = request
+
                 try:
-                    # REQ-2.5: forward request and kwargs unchanged; return exact response object.
-                    response = orig_send(self, request, **kwargs)
-                    http_status, retry_after = _extract_response_metadata(response)
-                    status = "ERROR" if (http_status is not None and http_status >= 400) else "SUCCESS"
+                    for reissue_idx in range(DEFAULT_MAX_DIRECTIVE_REISSUES + 1):
+                        error_class = None
+                        http_status = None
+                        retry_after = None
+                        caught_exc: BaseException | None = None
+                        response: Any = None
+                        try:
+                            # REQ-2.5: forward request and kwargs unchanged unless a directive created active_request.
+                            response = orig_send(self, active_request, **kwargs)
+                            http_status, retry_after = _extract_response_metadata(response)
+                            status = "ERROR" if (http_status is not None and http_status >= 400) else "SUCCESS"
+                            if (
+                                dc is None
+                                or not canonical
+                                or reissue_idx >= DEFAULT_MAX_DIRECTIVE_REISSUES
+                                or not is_recoverable_protocol_failure(http_status, None)
+                            ):
+                                return response
+                        except BaseException as exc:
+                            status = "ERROR"
+                            caught_exc = exc
+                            error_class = _classify_requests_exception(exc, requests)
+                            err_resp = getattr(exc, "response", None)
+                            if err_resp is not None:
+                                http_status, retry_after = _extract_response_metadata(err_resp)
+                            if (
+                                dc is None
+                                or not canonical
+                                or reissue_idx >= DEFAULT_MAX_DIRECTIVE_REISSUES
+                                or not isinstance(exc, Exception)
+                                or not is_recoverable_protocol_failure(http_status, error_class)
+                            ):
+                                raise
+
+                        _, host, path, _ = _extract_prepared_request_details(active_request)
+                        provider = infer_requests_provider(host, protocol_version=proto_ver)
+                        cur_model = _extract_requests_model(active_request)
+                        directive = dc.request_directive_sync(
+                            {
+                                "kind": "protocol_recovery",
+                                "correlation_id": corr_id,
+                                "operation_class": OP_CLASS_READ_ONLY,
+                                "error_class": error_class,
+                                "http_status": http_status,
+                                "retry_after": retry_after,
+                                "model": cur_model,
+                                "provider": provider,
+                                "transport": "requests",
+                                "attempt": reissue_idx + 1,
+                                "operation_context": {
+                                    "step_id": parent_step_id,
+                                    "parent_correlation_id": parent_corr_id,
+                                    "node_name": get_current_node_name(),
+                                    "graph_run_id": get_current_graph_run_id(),
+                                    "host": host,
+                                    "path": path,
+                                },
+                            }
+                        )
+                        if directive is None or directive.is_fallback:
+                            if caught_exc is not None:
+                                raise caught_exc
+                            return response
+
+                        if directive.action == "RETRY":
+                            delay_sec = clamp_retry_delay_sec(directive.parameters)
+                            if delay_sec > 0.0:
+                                time.sleep(delay_sec)
+                            continue
+
+                        if directive.action in {"FALLBACK_MODEL", "STEER"}:
+                            rewritten = _apply_requests_directive_rewrite(
+                                active_request,
+                                directive,
+                                provider=provider,
+                                host=host,
+                                current_model=cur_model,
+                            )
+                            if rewritten is None:
+                                if caught_exc is not None:
+                                    raise caught_exc
+                                return response
+                            active_request = rewritten
+                            continue
+
+                        if caught_exc is not None:
+                            raise caught_exc
+                        return response
                     return response
-                except BaseException as exc:
-                    status = "ERROR"
-                    error_class = _classify_requests_exception(exc, requests)
-                    err_resp = getattr(exc, "response", None)
-                    if err_resp is not None:
-                        http_status, retry_after = _extract_response_metadata(err_resp)
-                    raise
                 finally:
                     try:
                         duration_ms = int((time.perf_counter() - start_time) * 1000) if start_time else 0
                         _emit_requests_telemetry(
-                            request,
+                            active_request,
                             status=status,
                             http_status=http_status,
                             error_class=error_class,
@@ -381,6 +553,7 @@ def install_requests_hook(worker: Any = None) -> HookStatus:
                             parent_corr_id=parent_corr_id,
                             parent_step_id=parent_step_id,
                             canonical_owner=canonical,
+                            correlation_id=corr_id,
                         )
                     except Exception as exc:
                         log_telemetry_warning("Failed to finalize requests telemetry", exc)

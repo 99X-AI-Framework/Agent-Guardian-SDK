@@ -17,7 +17,16 @@ import uuid
 from agent_guardian.bootstrap.context import (
     current_correlation_id,
     current_step_id,
+    get_current_graph_run_id,
+    get_current_node_name,
     tool_context,
+)
+from agent_guardian.bootstrap.directive_client import (
+    Directive,
+    GuardianToolRejected,
+    OP_CLASS_NON_IDEMPOTENT,
+    get_active_directive_client,
+    normalize_operation_class,
 )
 from agent_guardian.bootstrap.hook_report import (
     HOOK_STATE_ACTIVE,
@@ -147,6 +156,100 @@ def _extract_idempotency_key(arguments: dict[str, Any], config: Any = None) -> s
 def _resolve_tool_name(tool_instance: Any) -> str:
     raw_name = getattr(tool_instance, "name", None) or tool_instance.__class__.__name__
     return str(raw_name).strip() or "unknown_tool"
+
+
+def _resolve_tool_operation_class(
+    tool_instance: Any,
+    arguments: dict[str, Any],
+    config: Any = None,
+) -> str:
+    """Resolve operation class for tool_gate / fail-closed decisions (default NON_IDEMPOTENT when gated)."""
+    candidates: list[Any] = []
+    if isinstance(config, dict):
+        meta = config.get("metadata")
+        if isinstance(meta, dict) and "operation_class" in meta:
+            candidates.append(meta["operation_class"])
+    tool_meta = getattr(tool_instance, "metadata", None)
+    if isinstance(tool_meta, dict) and "operation_class" in tool_meta:
+        candidates.append(tool_meta["operation_class"])
+    if "operation_class" in arguments:
+        candidates.append(arguments["operation_class"])
+
+    for cand in candidates:
+        if isinstance(cand, str) and cand.strip():
+            return normalize_operation_class(cand)
+    return OP_CLASS_NON_IDEMPOTENT
+
+
+def _is_mutating_tool(tool_instance: Any, operation_class: str, is_gated: bool) -> bool:
+    if is_gated or operation_class == OP_CLASS_NON_IDEMPOTENT:
+        return True
+    tool_meta = getattr(tool_instance, "metadata", None)
+    if isinstance(tool_meta, dict) and bool(tool_meta.get("mutating")):
+        return True
+    return bool(getattr(tool_instance, "mutating", False))
+
+
+def _flush_tool_start_sync(worker: Any, timeout: float = 0.5) -> None:
+    """REQ-5.11: Bounded flush of TOOL_START before a gated/mutating tool executes."""
+    if worker is None:
+        return
+    try:
+        if hasattr(worker, "flush_telemetry_sync") and callable(worker.flush_telemetry_sync):
+            worker.flush_telemetry_sync(timeout=timeout)
+        elif hasattr(worker, "sender") and hasattr(worker.sender, "wait_until_drained"):
+            worker.sender.wait_until_drained(timeout=timeout)
+    except Exception as exc:
+        log_telemetry_warning("Failed to flush TOOL_START synchronously", exc)
+
+
+async def _flush_tool_start_async(worker: Any, timeout: float = 0.5) -> None:
+    """REQ-5.11, REQ-2.6: Non-blocking async flush of TOOL_START before a gated/mutating tool executes."""
+    if worker is None:
+        return
+    try:
+        if hasattr(worker, "flush_telemetry_async") and callable(worker.flush_telemetry_async):
+            await worker.flush_telemetry_async(timeout=timeout)
+        elif hasattr(worker, "sender") and hasattr(worker.sender, "wait_until_drained_async"):
+            await worker.sender.wait_until_drained_async(timeout=timeout)
+    except Exception as exc:
+        log_telemetry_warning("Failed to flush TOOL_START asynchronously", exc)
+
+
+def _enforce_tool_gate_directive(
+    directive: Directive | None,
+    *,
+    tool_name: str,
+    corr_id: str,
+) -> None:
+    """Raise GuardianToolRejected unless directive explicitly approves or fail-opens (REQ-3.3, REQ-8.6)."""
+    if directive is None:
+        raise GuardianToolRejected(
+            tool_name,
+            action="BLOCK",
+            reason="invalid, expired, or unverified tool_gate directive",
+            correlation_id=corr_id,
+        )
+    if directive.is_fallback:
+        if directive.should_proceed:
+            return
+        reason = directive.fail_mode.reason if directive.fail_mode is not None else "directive timeout"
+        raise GuardianToolRejected(
+            tool_name,
+            action=directive.action,
+            reason=f"fail-closed ({reason})",
+            correlation_id=corr_id,
+        )
+    if directive.action in {"APPROVE", "RESUME"}:
+        return
+    reason_param = directive.parameters.get("reason")
+    reason_str = str(reason_param) if isinstance(reason_param, str) and reason_param.strip() else None
+    raise GuardianToolRejected(
+        tool_name,
+        action=directive.action,
+        reason=reason_str,
+        correlation_id=corr_id,
+    )
 
 
 def _format_output_sample(output: Any) -> str:
@@ -447,6 +550,43 @@ def install_langchain_hook(
                 status = "ERROR"
                 output_sample = ""
                 try:
+                    dc = get_active_directive_client(worker_ref) if proto_ver != "1.0" else None
+                    is_gated = False
+                    if dc is not None:
+                        dc.ensure_handshake_sync()
+                        is_gated = dc.is_tool_gated(tool_name)
+                    tool_op_class = _resolve_tool_operation_class(self, normalized_args, config)
+
+                    # REQ-5.11: flush TOOL_START boundedly before a gated/mutating tool executes.
+                    if proto_ver != "1.0" and (is_gated or bool(getattr(self, "mutating", False))):
+                        _flush_tool_start_sync(worker_ref)
+
+                    # REQ-3.3, REQ-8.6: pause at tool boundary ONLY when Supervisor marks tool as gated.
+                    if dc is not None and is_gated:
+                        gate_directive = dc.request_directive_sync(
+                            {
+                                "kind": "tool_gate",
+                                "correlation_id": corr_id,
+                                "operation_id": operation_id,
+                                "tool_name": tool_name,
+                                "arguments": normalized_args,
+                                "idempotency_key_present": idem_key is not None,
+                                "operation_class": tool_op_class,
+                                "operation_context": {
+                                    "step_id": step_id,
+                                    "parent_correlation_id": parent_corr_id,
+                                    "node_name": get_current_node_name(),
+                                    "graph_run_id": get_current_graph_run_id(),
+                                },
+                            }
+                        )
+                        _enforce_tool_gate_directive(
+                            gate_directive,
+                            tool_name=tool_name,
+                            corr_id=corr_id,
+                        )
+
+                    # REQ-5.11: execute tool once; never auto-replay a tool.
                     with tool_context(corr_id, step_id):
                         result = _ORIGINAL_INVOKE(self, input, config=config, **kwargs)
                     status = "SUCCESS"
@@ -531,6 +671,42 @@ def install_langchain_hook(
                 status = "ERROR"
                 output_sample = ""
                 try:
+                    dc = get_active_directive_client(worker_ref) if proto_ver != "1.0" else None
+                    is_gated = False
+                    if dc is not None:
+                        await dc.ensure_handshake_async()
+                        is_gated = dc.is_tool_gated(tool_name)
+                    tool_op_class = _resolve_tool_operation_class(self, normalized_args, config)
+
+                    # REQ-5.11, REQ-2.6: non-blocking async flush of TOOL_START before gated/mutating tool.
+                    if proto_ver != "1.0" and (is_gated or bool(getattr(self, "mutating", False))):
+                        await _flush_tool_start_async(worker_ref)
+
+                    # REQ-3.3, REQ-8.6, REQ-2.6: awaitable cancellation-safe pre-tool pause when gated.
+                    if dc is not None and is_gated:
+                        gate_directive = await dc.request_directive_async(
+                            {
+                                "kind": "tool_gate",
+                                "correlation_id": corr_id,
+                                "operation_id": operation_id,
+                                "tool_name": tool_name,
+                                "arguments": normalized_args,
+                                "idempotency_key_present": idem_key is not None,
+                                "operation_class": tool_op_class,
+                                "operation_context": {
+                                    "step_id": step_id,
+                                    "parent_correlation_id": parent_corr_id,
+                                    "node_name": get_current_node_name(),
+                                    "graph_run_id": get_current_graph_run_id(),
+                                },
+                            }
+                        )
+                        _enforce_tool_gate_directive(
+                            gate_directive,
+                            tool_name=tool_name,
+                            corr_id=corr_id,
+                        )
+
                     with tool_context(corr_id, step_id):
                         result = await _ORIGINAL_AINVOKE(self, input, config=config, **kwargs)
                     status = "SUCCESS"

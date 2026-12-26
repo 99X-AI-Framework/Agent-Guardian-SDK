@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 import uuid
 
 from agent_guardian.bootstrap.safety import log_telemetry_warning
@@ -47,6 +48,238 @@ from agent_guardian.contract import SUPPORTED_PROTOCOL_VERSIONS
 DEFAULT_DIRECTIVE_TIMEOUT_SEC = 30.0  # SRS 5.1: directive timeout defaults to 30 seconds
 DEFAULT_MAX_RETRIES = 1
 MAX_CONSUMED_IDS = 4096
+DEFAULT_MAX_DIRECTIVE_REISSUES = 3  # Local safety ceiling against directive retry loops (REQ-2.4)
+MAX_RETRY_DELAY_SEC = 30.0  # Bounded sleep cap for RETRY{delay_ms} (SRS 5.2, Global Rule 5)
+MAX_STEER_MESSAGE_CHARS = 4096
+
+_RECOVERABLE_HTTP_STATUSES = frozenset({429, 503})
+_RECOVERABLE_TIMEOUT_CLASSES = frozenset(
+    {
+        "TIMEOUT",
+        "Timeout",
+        "APITimeoutError",
+        "ReadTimeout",
+        "ConnectTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+    }
+)
+_KNOWN_VENDOR_PREFIXES = frozenset(
+    {
+        "openai",
+        "anthropic",
+        "google",
+        "gemini",
+        "mistral",
+        "mistralai",
+        "cohere",
+        "bedrock",
+        "vertex",
+        "azure",
+        "deepseek",
+        "meta-llama",
+        "xai",
+    }
+)
+_VALID_STEER_ROLES = frozenset({"system", "user", "developer", "assistant"})
+
+
+class GuardianToolRejected(Exception):
+    """Raised when a gated tool is rejected, aborted, or fail-closed before execution (REQ-3.3, REQ-8.6)."""
+
+    def __init__(
+        self,
+        tool_name: str,
+        *,
+        action: str = "REJECT",
+        reason: str | None = None,
+        correlation_id: str | None = None,
+    ) -> None:
+        self.tool_name = str(tool_name)
+        self.action = str(action)
+        self.reason = reason
+        self.correlation_id = correlation_id
+        detail = f" ({reason})" if reason else ""
+        super().__init__(
+            f"Execution of gated tool '{self.tool_name}' blocked by Agent Guardian [{self.action}]{detail}"
+        )
+
+
+def is_recoverable_protocol_failure(
+    http_status: int | None,
+    error_class: str | None,
+) -> bool:
+    """Return True when an HTTP/SDK failure (429, 503, or timeout) is eligible for a recovery directive."""
+    if http_status in _RECOVERABLE_HTTP_STATUSES:
+        return True
+    if isinstance(error_class, str) and (
+        error_class in _RECOVERABLE_TIMEOUT_CLASSES or "timeout" in error_class.lower()
+    ):
+        return True
+    return False
+
+
+def clamp_retry_delay_sec(
+    parameters: dict[str, Any] | None,
+    *,
+    max_delay_sec: float = MAX_RETRY_DELAY_SEC,
+) -> float:
+    """Parse bounded RETRY delay in seconds from directive parameters {'delay_ms': ...} (SRS 5.2)."""
+    if not isinstance(parameters, dict):
+        return 0.0
+    raw_ms = parameters.get("delay_ms")
+    if raw_ms is None and "delay_sec" in parameters:
+        raw_sec = parameters.get("delay_sec")
+        if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) and math.isfinite(raw_sec):
+            return max(0.0, min(float(max_delay_sec), float(raw_sec)))
+        return 0.0
+    if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool) and math.isfinite(raw_ms):
+        return max(0.0, min(float(max_delay_sec), float(raw_ms) / 1000.0))
+    return 0.0
+
+
+def _normalize_provider_family(provider: str | None) -> str:
+    norm = (provider or "").strip().lower()
+    if norm.startswith("sdk:"):
+        norm = norm[4:]
+    return norm
+
+
+def _extract_host_from_url_or_host(value: str | None) -> str:
+    raw = (value or "").strip().lower()
+    if not raw:
+        return ""
+    if "://" in raw:
+        parsed = urlsplit(raw)
+        if parsed.hostname:
+            return f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
+    return raw.rstrip("/")
+
+
+def validate_same_provider_fallback(
+    *,
+    parameters: dict[str, Any] | None,
+    current_provider: str | None,
+    current_host: str | None = None,
+    current_base_url: str | None = None,
+    current_model: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Validate FALLBACK_MODEL parameters against REQ-7.3 (never rewrite across providers or endpoints).
+
+    Returns (validated_model_name, None) when allowed, or (None, refusal_reason) when refused.
+    """
+    if not isinstance(parameters, dict):
+        return None, "missing directive parameters"
+
+    raw_target = parameters.get("model")
+    if not isinstance(raw_target, str) or not raw_target.strip():
+        return None, "FALLBACK_MODEL missing non-empty 'model'"
+    target_model = raw_target.strip()
+    if "://" in target_model:
+        return None, f"FALLBACK_MODEL model {target_model!r} contains a URL scheme"
+
+    cur_family = _normalize_provider_family(current_provider)
+    cur_host_norm = _extract_host_from_url_or_host(current_host) or _extract_host_from_url_or_host(current_base_url)
+    cur_base_norm = (current_base_url or "").strip().rstrip("/").lower()
+
+    # 1. Explicit provider override check
+    dir_provider = parameters.get("provider")
+    if dir_provider is not None:
+        if not isinstance(dir_provider, str) or _normalize_provider_family(dir_provider) != cur_family:
+            return (
+                None,
+                f"cross-provider rewrite from {current_provider!r} to {dir_provider!r} is prohibited (REQ-7.3)",
+            )
+
+    # 2. Explicit base_url / url / host / endpoint override check
+    for url_key in ("base_url", "url", "endpoint"):
+        dir_url = parameters.get(url_key)
+        if dir_url is not None:
+            if not isinstance(dir_url, str):
+                return None, f"invalid {url_key} in FALLBACK_MODEL"
+            dir_url_norm = dir_url.strip().rstrip("/").lower()
+            dir_host_norm = _extract_host_from_url_or_host(dir_url)
+            if cur_base_norm and dir_url_norm and dir_url_norm != cur_base_norm:
+                return (
+                    None,
+                    f"endpoint rewrite from {current_base_url!r} to {dir_url!r} is prohibited (REQ-7.3)",
+                )
+            if cur_host_norm and dir_host_norm and dir_host_norm != cur_host_norm:
+                return (
+                    None,
+                    f"host rewrite from {cur_host_norm!r} to {dir_host_norm!r} is prohibited (REQ-7.3)",
+                )
+
+    dir_host = parameters.get("host")
+    if dir_host is not None:
+        if not isinstance(dir_host, str) or (
+            cur_host_norm and _extract_host_from_url_or_host(dir_host) != cur_host_norm
+        ):
+            return (
+                None,
+                f"host rewrite from {cur_host_norm!r} to {dir_host!r} is prohibited (REQ-7.3)",
+            )
+
+    # 3. Model vendor-prefix check (e.g. 'anthropic/claude-3-5-sonnet' against direct OpenAI endpoint)
+    is_openrouter_gateway = (
+        cur_family == "openrouter"
+        or "openrouter" in cur_host_norm
+        or "openrouter" in cur_base_norm
+    )
+    if "/" in target_model and not is_openrouter_gateway:
+        target_vendor = target_model.split("/", 1)[0].strip().lower()
+        cur_vendor = (
+            current_model.split("/", 1)[0].strip().lower()
+            if isinstance(current_model, str) and "/" in current_model
+            else ""
+        )
+        if cur_vendor and target_vendor != cur_vendor:
+            return (
+                None,
+                f"cross-provider model prefix change from {cur_vendor!r} to {target_vendor!r} is prohibited (REQ-7.3)",
+            )
+        if not cur_vendor and target_vendor in _KNOWN_VENDOR_PREFIXES:
+            if cur_family in _KNOWN_VENDOR_PREFIXES and target_vendor != cur_family:
+                return (
+                    None,
+                    f"cross-provider model {target_model!r} incompatible with provider {current_provider!r} (REQ-7.3)",
+                )
+            if cur_family in {"local", "httpx", "requests"} and target_vendor != "openai":
+                return (
+                    None,
+                    f"cross-provider model {target_model!r} refused on non-gateway endpoint (REQ-7.3)",
+                )
+
+    return target_model, None
+
+
+def extract_steer_message(parameters: dict[str, Any] | None) -> tuple[dict[str, str] | None, str | None]:
+    """Extract bounded advisory steering message dict {'role': ..., 'content': ...} (REQ-7.4, SRS 5.2).
+
+    Note (SRS 5.2): Prompt steering is advisory and does not guarantee model obedience.
+    """
+    if not isinstance(parameters, dict):
+        return None, "missing STEER parameters"
+    raw_msg = parameters.get("message")
+    if not isinstance(raw_msg, str) or not raw_msg.strip():
+        return None, "STEER directive missing non-empty 'message'"
+    raw_role = parameters.get("role", "system")
+    role = str(raw_role).strip().lower() if isinstance(raw_role, str) else "system"
+    if role not in _VALID_STEER_ROLES:
+        role = "system"
+    return {"role": role, "content": raw_msg[:MAX_STEER_MESSAGE_CHARS]}, None
+
+
+def get_active_directive_client(worker: Any) -> DirectiveClient | None:
+    """Return worker.directive_client when present and enabled for bidirectional control-plane calls."""
+    if worker is None:
+        return None
+    dc = getattr(worker, "directive_client", None)
+    if dc is None:
+        return None
+    if getattr(dc, "enabled", True) is False:
+        return None
+    return dc
 
 OP_CLASS_READ_ONLY = "READ_ONLY"
 OP_CLASS_IDEMPOTENT = "IDEMPOTENT"
@@ -425,12 +658,14 @@ class DirectiveClient:
         max_retries: int = DEFAULT_MAX_RETRIES,
         supervisor_loss_policy: str | None = None,
         on_version_negotiated: Callable[[str], None] | None = None,
+        enabled: bool = True,
     ) -> None:
         if host != "127.0.0.1":
             raise ValueError("DirectiveClient may connect only to loopback 127.0.0.1 (SRS 5.3)")
         self.host = "127.0.0.1"
         self.port = int(port)
         self.run_id = str(run_id)
+        self.enabled = bool(enabled)
         # Never expose token in repr or logs (REQ-4.2, REQ-5.4, SRS 5.3).
         self._token = str(token) if token is not None else ""
         self.supported_versions: list[str] = [str(v) for v in supported_versions]
@@ -465,9 +700,48 @@ class DirectiveClient:
         self._async_loop_id: int | None = None
 
         self._loss_logged_once = False
+        self._handshake_attempted = False
         self._consumed_ids: OrderedDict[str, None] = OrderedDict()
         self.ignored_duplicate_count = 0
         self.rejected_count = 0
+
+    def is_tool_gated(self, tool_name: str) -> bool:
+        """Return True when the Supervisor marked *tool_name* (or '*') as gated (REQ-3.3, REQ-8.6)."""
+        name = str(tool_name or "").strip()
+        if not name:
+            return False
+        with self._state_lock:
+            return name in self.gated_tools or "*" in self.gated_tools
+
+    def _maybe_update_gated_tools(self, raw_frame: dict[str, Any]) -> None:
+        """Update gated_tools if a Supervisor frame dynamically supplies a fresh list."""
+        candidates = raw_frame.get("gated_tools")
+        if candidates is None and isinstance(raw_frame.get("parameters"), dict):
+            candidates = raw_frame["parameters"].get("gated_tools")
+        if isinstance(candidates, list):
+            updated = frozenset(str(x).strip() for x in candidates if isinstance(x, str) and x.strip())
+            with self._state_lock:
+                self.gated_tools = updated
+
+    def ensure_handshake_sync(self, timeout: float | None = None) -> str | None:
+        """Ensure HELLO handshake has run at least once so gated_tools are populated before tool runs."""
+        if not self.enabled:
+            return None
+        with self._state_lock:
+            if self.negotiated_version is not None or self._handshake_attempted:
+                return self.negotiated_version
+            self._handshake_attempted = True
+        return self.handshake_sync(timeout=timeout)
+
+    async def ensure_handshake_async(self, timeout: float | None = None) -> str | None:
+        """Async variant of ensure_handshake_sync that never blocks the event loop."""
+        if not self.enabled:
+            return None
+        with self._state_lock:
+            if self.negotiated_version is not None or self._handshake_attempted:
+                return self.negotiated_version
+            self._handshake_attempted = True
+        return await self.handshake_async(timeout=timeout)
 
     def __repr__(self) -> str:
         return (
@@ -546,6 +820,7 @@ class DirectiveClient:
             self.negotiated_version = chosen
             self.gated_tools = gated_set
             self.auth_rejected = False
+            self._handshake_attempted = True
 
         if self._on_version_negotiated is not None:
             try:
@@ -735,6 +1010,7 @@ class DirectiveClient:
 
                         if not self._mark_message_id_consumed(directive.message_id or ""):
                             return None
+                        self._maybe_update_gated_tools(raw_reply)
                         return directive
 
                 except _AuthRejectedError as exc:
@@ -919,6 +1195,7 @@ class DirectiveClient:
 
                         if not self._mark_message_id_consumed(directive.message_id or ""):
                             return None
+                        self._maybe_update_gated_tools(raw_reply)
                         return directive
 
                 except asyncio.CancelledError:

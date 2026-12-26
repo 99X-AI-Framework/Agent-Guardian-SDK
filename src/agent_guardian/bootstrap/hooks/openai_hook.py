@@ -6,6 +6,7 @@ REQ-3.4, REQ-4.1, REQ-4.2, REQ-6.4, SRS 4.3, SRS 5.3.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 import functools
 import hashlib
@@ -21,8 +22,19 @@ from agent_guardian.bootstrap.context import (
     OWNER_SDK,
     current_correlation_id,
     current_step_id,
+    get_current_graph_run_id,
+    get_current_node_name,
     is_canonical_owner,
     sdk_request_context,
+)
+from agent_guardian.bootstrap.directive_client import (
+    DEFAULT_MAX_DIRECTIVE_REISSUES,
+    OP_CLASS_READ_ONLY,
+    clamp_retry_delay_sec,
+    extract_steer_message,
+    get_active_directive_client,
+    is_recoverable_protocol_failure,
+    validate_same_provider_fallback,
 )
 from agent_guardian.bootstrap.hook_report import (
     HOOK_STATE_ACTIVE,
@@ -586,31 +598,114 @@ def install_openai_hook(
                 http_status: int | None = None
                 error_class: str | None = None
                 retry_after: str | None = None
+                dc = get_active_directive_client(worker_ref) if canonical else None
+                active_kwargs = kwargs
+                client_base_url = str(getattr(getattr(self, "_client", None), "base_url", "") or "")
 
                 try:
-                    with sdk_request_context(corr_id, step_id):
-                        # REQ-2.5: forward all arguments unchanged and return exact SDK response object.
-                        response = orig_sync_create(self, *args, **kwargs)
-                    status = "SUCCESS"
-                    try:
-                        resolved_model, output_sample, token_usage, http_status = _extract_completion_metadata(
-                            response,
-                            requested_model=requested_model,
-                            is_streaming=is_streaming,
-                            max_output_chars=bound,
-                        )
-                    except Exception as meta_exc:
-                        log_telemetry_warning("Failed to extract OpenAI sync response metadata", meta_exc)
-                        http_status = 200
-                    return response
-                except BaseException as exc:
-                    status = "ERROR"
-                    try:
-                        error_class, http_status, retry_after = _classify_openai_exception(exc)
-                    except Exception as cls_exc:
-                        log_telemetry_warning("Failed to classify OpenAI sync exception", cls_exc)
-                        error_class = type(exc).__name__ or "OpenAIError"
-                    raise
+                    for reissue_idx in range(DEFAULT_MAX_DIRECTIVE_REISSUES + 1):
+                        error_class = None
+                        http_status = None
+                        retry_after = None
+                        try:
+                            with sdk_request_context(corr_id, step_id):
+                                # REQ-2.5: forward arguments unchanged unless an explicit directive modified active_kwargs.
+                                response = orig_sync_create(self, *args, **active_kwargs)
+                            status = "SUCCESS"
+                            try:
+                                resolved_model, output_sample, token_usage, http_status = _extract_completion_metadata(
+                                    response,
+                                    requested_model=requested_model,
+                                    is_streaming=is_streaming,
+                                    max_output_chars=bound,
+                                )
+                            except Exception as meta_exc:
+                                log_telemetry_warning("Failed to extract OpenAI sync response metadata", meta_exc)
+                                http_status = 200
+                            return response
+                        except BaseException as exc:
+                            status = "ERROR"
+                            try:
+                                error_class, http_status, retry_after = _classify_openai_exception(exc)
+                            except Exception as cls_exc:
+                                log_telemetry_warning("Failed to classify OpenAI sync exception", cls_exc)
+                                error_class = type(exc).__name__ or "OpenAIError"
+
+                            if (
+                                dc is None
+                                or not canonical
+                                or reissue_idx >= DEFAULT_MAX_DIRECTIVE_REISSUES
+                                or not isinstance(exc, Exception)
+                                or not is_recoverable_protocol_failure(http_status, error_class)
+                            ):
+                                raise
+
+                            directive = dc.request_directive_sync(
+                                {
+                                    "kind": "protocol_recovery",
+                                    "correlation_id": corr_id,
+                                    "operation_class": OP_CLASS_READ_ONLY,
+                                    "error_class": error_class,
+                                    "http_status": http_status,
+                                    "retry_after": retry_after,
+                                    "model": requested_model,
+                                    "provider": "sdk:openai",
+                                    "transport": "sdk",
+                                    "attempt": reissue_idx + 1,
+                                    "operation_context": {
+                                        "step_id": step_id,
+                                        "parent_correlation_id": parent_corr_id,
+                                        "node_name": get_current_node_name(),
+                                        "graph_run_id": get_current_graph_run_id(),
+                                        "endpoint": "chat.completions.create",
+                                        "base_url": client_base_url,
+                                    },
+                                }
+                            )
+                            if directive is None or directive.is_fallback:
+                                raise
+
+                            if directive.action == "RETRY":
+                                delay_sec = clamp_retry_delay_sec(directive.parameters)
+                                if delay_sec > 0.0:
+                                    time.sleep(delay_sec)
+                                continue
+
+                            if directive.action == "FALLBACK_MODEL":
+                                new_model, refusal = validate_same_provider_fallback(
+                                    parameters=directive.parameters,
+                                    current_provider="sdk:openai",
+                                    current_base_url=client_base_url,
+                                    current_model=requested_model,
+                                )
+                                if new_model is None:
+                                    log_telemetry_warning(
+                                        f"Refused FALLBACK_MODEL directive in OpenAI sync hook: {refusal}"
+                                    )
+                                    raise
+                                active_kwargs = {**active_kwargs, "model": new_model}
+                                requested_model = new_model
+                                resolved_model = new_model
+                                sdk_args, _, idem_present = _build_sdk_arguments(active_kwargs)
+                                continue
+
+                            if directive.action == "STEER":
+                                # SRS 5.2: prompt steering appends one advisory message; obedience is not guaranteed.
+                                steer_msg, steer_err = extract_steer_message(directive.parameters)
+                                cur_msgs = active_kwargs.get("messages")
+                                if steer_msg is None or not isinstance(cur_msgs, (list, tuple)):
+                                    log_telemetry_warning(
+                                        f"Refused STEER directive in OpenAI sync hook: {steer_err or 'messages list missing'}"
+                                    )
+                                    raise
+                                active_kwargs = {
+                                    **active_kwargs,
+                                    "messages": [*list(cur_msgs), steer_msg],
+                                }
+                                sdk_args, _, idem_present = _build_sdk_arguments(active_kwargs)
+                                continue
+
+                            raise
                 finally:
                     try:
                         duration_ms = int((time.perf_counter() - start_time) * 1000) if start_time else 0
@@ -672,31 +767,113 @@ def install_openai_hook(
                 http_status: int | None = None
                 error_class: str | None = None
                 retry_after: str | None = None
+                dc = get_active_directive_client(worker_ref) if canonical else None
+                active_kwargs = kwargs
+                client_base_url = str(getattr(getattr(self, "_client", None), "base_url", "") or "")
 
                 try:
-                    with sdk_request_context(corr_id, step_id):
-                        # REQ-2.5, REQ-2.6: await original coroutine without blocking the event loop.
-                        response = await orig_async_create(self, *args, **kwargs)
-                    status = "SUCCESS"
-                    try:
-                        resolved_model, output_sample, token_usage, http_status = _extract_completion_metadata(
-                            response,
-                            requested_model=requested_model,
-                            is_streaming=is_streaming,
-                            max_output_chars=bound,
-                        )
-                    except Exception as meta_exc:
-                        log_telemetry_warning("Failed to extract OpenAI async response metadata", meta_exc)
-                        http_status = 200
-                    return response
-                except BaseException as exc:
-                    status = "ERROR"
-                    try:
-                        error_class, http_status, retry_after = _classify_openai_exception(exc)
-                    except Exception as cls_exc:
-                        log_telemetry_warning("Failed to classify OpenAI async exception", cls_exc)
-                        error_class = type(exc).__name__ or "OpenAIError"
-                    raise
+                    for reissue_idx in range(DEFAULT_MAX_DIRECTIVE_REISSUES + 1):
+                        error_class = None
+                        http_status = None
+                        retry_after = None
+                        try:
+                            with sdk_request_context(corr_id, step_id):
+                                # REQ-2.5, REQ-2.6: await original coroutine without blocking the event loop.
+                                response = await orig_async_create(self, *args, **active_kwargs)
+                            status = "SUCCESS"
+                            try:
+                                resolved_model, output_sample, token_usage, http_status = _extract_completion_metadata(
+                                    response,
+                                    requested_model=requested_model,
+                                    is_streaming=is_streaming,
+                                    max_output_chars=bound,
+                                )
+                            except Exception as meta_exc:
+                                log_telemetry_warning("Failed to extract OpenAI async response metadata", meta_exc)
+                                http_status = 200
+                            return response
+                        except BaseException as exc:
+                            status = "ERROR"
+                            try:
+                                error_class, http_status, retry_after = _classify_openai_exception(exc)
+                            except Exception as cls_exc:
+                                log_telemetry_warning("Failed to classify OpenAI async exception", cls_exc)
+                                error_class = type(exc).__name__ or "OpenAIError"
+
+                            if (
+                                dc is None
+                                or not canonical
+                                or reissue_idx >= DEFAULT_MAX_DIRECTIVE_REISSUES
+                                or not isinstance(exc, Exception)
+                                or not is_recoverable_protocol_failure(http_status, error_class)
+                            ):
+                                raise
+
+                            directive = await dc.request_directive_async(
+                                {
+                                    "kind": "protocol_recovery",
+                                    "correlation_id": corr_id,
+                                    "operation_class": OP_CLASS_READ_ONLY,
+                                    "error_class": error_class,
+                                    "http_status": http_status,
+                                    "retry_after": retry_after,
+                                    "model": requested_model,
+                                    "provider": "sdk:openai",
+                                    "transport": "sdk",
+                                    "attempt": reissue_idx + 1,
+                                    "operation_context": {
+                                        "step_id": step_id,
+                                        "parent_correlation_id": parent_corr_id,
+                                        "node_name": get_current_node_name(),
+                                        "graph_run_id": get_current_graph_run_id(),
+                                        "endpoint": "chat.completions.create",
+                                        "base_url": client_base_url,
+                                    },
+                                }
+                            )
+                            if directive is None or directive.is_fallback:
+                                raise
+
+                            if directive.action == "RETRY":
+                                delay_sec = clamp_retry_delay_sec(directive.parameters)
+                                if delay_sec > 0.0:
+                                    await asyncio.sleep(delay_sec)
+                                continue
+
+                            if directive.action == "FALLBACK_MODEL":
+                                new_model, refusal = validate_same_provider_fallback(
+                                    parameters=directive.parameters,
+                                    current_provider="sdk:openai",
+                                    current_base_url=client_base_url,
+                                    current_model=requested_model,
+                                )
+                                if new_model is None:
+                                    log_telemetry_warning(
+                                        f"Refused FALLBACK_MODEL directive in OpenAI async hook: {refusal}"
+                                    )
+                                    raise
+                                active_kwargs = {**active_kwargs, "model": new_model}
+                                requested_model = new_model
+                                resolved_model = new_model
+                                sdk_args, _, idem_present = _build_sdk_arguments(active_kwargs)
+                                continue
+
+                            if directive.action == "STEER":
+                                steer_msg, steer_err = extract_steer_message(directive.parameters)
+                                cur_msgs = active_kwargs.get("messages")
+                                if steer_msg is None or not isinstance(cur_msgs, (list, tuple)):
+                                    log_telemetry_warning(
+                                        f"Refused STEER directive in OpenAI async hook: {steer_err or 'messages list missing'}"
+                                    )
+                                    raise
+                                active_kwargs = {
+                                    **active_kwargs,
+                                    "messages": [*list(cur_msgs), steer_msg],
+                                }
+                                sdk_args, _, idem_present = _build_sdk_arguments(active_kwargs)
+                                continue
+
+                            raise
                 finally:
                     try:
                         duration_ms = int((time.perf_counter() - start_time) * 1000) if start_time else 0

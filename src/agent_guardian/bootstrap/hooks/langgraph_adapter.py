@@ -24,6 +24,7 @@ from agent_guardian.bootstrap.context import (
     graph_run_context,
     node_context,
 )
+from agent_guardian.bootstrap.directive_client import GuardianToolRejected
 from agent_guardian.bootstrap.hook_report import (
     HOOK_STATE_ACTIVE,
     HOOK_STATE_FAILED,

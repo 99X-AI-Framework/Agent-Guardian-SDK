@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import math
@@ -318,6 +319,28 @@ class Sender:
                     self._increment_dropped(1)
         finally:
             self._close_socket()
+
+    def wait_until_drained(self, timeout: float = 0.5) -> bool:
+        """Wait boundedly for currently queued messages (e.g. TOOL_START) to flush without stopping Sender (REQ-5.11)."""
+        deadline = time.monotonic() + max(0.01, float(timeout))
+        while time.monotonic() < deadline:
+            if self._stop_event.is_set() or self._connect_failed:
+                return False
+            if self.queue.unfinished_tasks == 0:
+                return True
+            time.sleep(min(0.005, max(0.001, deadline - time.monotonic())))
+        return self.queue.unfinished_tasks == 0
+
+    async def wait_until_drained_async(self, timeout: float = 0.5) -> bool:
+        """Await bounded flush of queued messages without blocking the asyncio event loop (REQ-2.6, REQ-5.11)."""
+        deadline = time.monotonic() + max(0.01, float(timeout))
+        while time.monotonic() < deadline:
+            if self._stop_event.is_set() or self._connect_failed:
+                return False
+            if self.queue.unfinished_tasks == 0:
+                return True
+            await asyncio.sleep(min(0.005, max(0.001, deadline - time.monotonic())))
+        return self.queue.unfinished_tasks == 0
 
     def flush(self, timeout: float = 2.0, final_message: dict[str, Any] | None = None) -> None:
         """Drain queued messages and deliver final_message within timeout seconds. Never raises."""

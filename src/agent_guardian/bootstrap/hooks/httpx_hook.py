@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import functools
+import json
 import threading
 import time
 from typing import Any
@@ -14,7 +16,19 @@ from agent_guardian.bootstrap.context import (
     OWNER_HTTP,
     current_correlation_id,
     current_step_id,
+    get_current_graph_run_id,
+    get_current_node_name,
     is_canonical_owner,
+)
+from agent_guardian.bootstrap.directive_client import (
+    DEFAULT_MAX_DIRECTIVE_REISSUES,
+    Directive,
+    OP_CLASS_READ_ONLY,
+    clamp_retry_delay_sec,
+    extract_steer_message,
+    get_active_directive_client,
+    is_recoverable_protocol_failure,
+    validate_same_provider_fallback,
 )
 from agent_guardian.bootstrap.hook_report import (
     HOOK_STATE_ACTIVE,
@@ -226,6 +240,89 @@ def _worker_protocol_version(worker: Any) -> str:
     return "1.0"
 
 
+def _read_httpx_json_body(request: Any) -> dict[str, Any] | None:
+    """Decode materialized JSON object body on an httpx.Request without consuming unread streams."""
+    try:
+        if not hasattr(request, "_content"):
+            return None
+        raw = request.content
+        if not isinstance(raw, (bytes, bytearray)) or not raw:
+            return None
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _extract_httpx_model(request: Any) -> str | None:
+    body = _read_httpx_json_body(request)
+    if body is None:
+        return None
+    val = body.get("model")
+    return str(val).strip() if isinstance(val, str) and val.strip() else None
+
+
+def _apply_httpx_directive_rewrite(
+    mod: Any,
+    request: Any,
+    directive: Directive,
+    *,
+    provider: str,
+    host: str,
+    current_model: str | None,
+) -> Any | None:
+    """Build a modified httpx.Request for FALLBACK_MODEL or STEER, or return None on refusal (REQ-2.5, REQ-7.3)."""
+    body = _read_httpx_json_body(request)
+    if body is None:
+        log_telemetry_warning(f"Cannot apply {directive.action} to non-JSON httpx request")
+        return None
+
+    if directive.action == "FALLBACK_MODEL":
+        new_model, refusal = validate_same_provider_fallback(
+            parameters=directive.parameters,
+            current_provider=provider,
+            current_host=host,
+            current_base_url=str(getattr(request, "url", "") or ""),
+            current_model=current_model,
+        )
+        if new_model is None:
+            log_telemetry_warning(f"Refused FALLBACK_MODEL directive in httpx hook: {refusal}")
+            return None
+        updated_body = {**body, "model": new_model}
+    elif directive.action == "STEER":
+        steer_msg, steer_err = extract_steer_message(directive.parameters)
+        msgs = body.get("messages")
+        if steer_msg is None or not isinstance(msgs, list):
+            log_telemetry_warning(
+                f"Refused STEER directive in httpx hook: {steer_err or 'messages list missing'}"
+            )
+            return None
+        updated_body = {**body, "messages": [*msgs, steer_msg]}
+    else:
+        return None
+
+    try:
+        new_bytes = json.dumps(updated_body).encode("utf-8")
+        headers_items = [
+            (k, v)
+            for k, v in request.headers.items()
+            if str(k).strip().lower() != "content-length"
+        ]
+        req_cls = getattr(mod, "Request", None)
+        if req_cls is None:
+            return None
+        return req_cls(
+            method=request.method,
+            url=request.url,
+            headers=headers_items,
+            content=new_bytes,
+            extensions=dict(getattr(request, "extensions", {}) or {}),
+        )
+    except Exception as exc:
+        log_telemetry_warning(f"Failed to construct rewritten httpx request for {directive.action}", exc)
+        return None
+
+
 def _build_and_dispatch(
     worker: Any,
     *,
@@ -370,37 +467,119 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
         http_status: int | None = None
         error_class: str | None = None
         retry_after: str | None = None
+        proto_ver = _worker_protocol_version(worker)
+        dc = get_active_directive_client(worker) if (canonical and proto_ver != "1.0") else None
+        active_request = request
+
         try:
-            # REQ-2.5: forward request, args, and kwargs unchanged; return exact response object.
-            response = orig_sync_send(self, request, *args, **kwargs)
-            try:
-                status_code = getattr(response, "status_code", 200)
-                is_int_code = isinstance(status_code, int) and not isinstance(status_code, bool)
-                status = "ERROR" if (is_int_code and status_code >= 400) else "SUCCESS"
-            except Exception:
-                status = "SUCCESS"
-            http_status, retry_after = _extract_response_metadata(response)
+            for reissue_idx in range(DEFAULT_MAX_DIRECTIVE_REISSUES + 1):
+                error_class = None
+                http_status = None
+                retry_after = None
+                caught_exc: Exception | None = None
+                response: Any = None
+                try:
+                    # REQ-2.5: forward request, args, and kwargs unchanged unless a directive created active_request.
+                    response = orig_sync_send(self, active_request, *args, **kwargs)
+                    try:
+                        status_code = getattr(response, "status_code", 200)
+                        is_int_code = isinstance(status_code, int) and not isinstance(status_code, bool)
+                        status = "ERROR" if (is_int_code and status_code >= 400) else "SUCCESS"
+                    except Exception:
+                        status = "SUCCESS"
+                    http_status, retry_after = _extract_response_metadata(response)
+                    if (
+                        dc is None
+                        or not canonical
+                        or reissue_idx >= DEFAULT_MAX_DIRECTIVE_REISSUES
+                        or not is_recoverable_protocol_failure(http_status, None)
+                    ):
+                        return response
+                except Exception as exc:
+                    status = "ERROR"
+                    caught_exc = exc
+                    try:
+                        error_class = _classify_httpx_exception(exc, mod)
+                        err_resp = getattr(exc, "response", None)
+                        if err_resp is not None:
+                            http_status, retry_after = _extract_response_metadata(err_resp)
+                    except Exception as inner_exc:
+                        log_telemetry_warning("Failed to classify httpx sync exception", inner_exc)
+                    if (
+                        dc is None
+                        or not canonical
+                        or reissue_idx >= DEFAULT_MAX_DIRECTIVE_REISSUES
+                        or not is_recoverable_protocol_failure(http_status, error_class)
+                    ):
+                        raise
+                except BaseException as exc:
+                    status = "ERROR"
+                    error_class = type(exc).__name__ or "BaseException"
+                    raise
+
+                # Canonical owner only (REQ-2.4): request at most one directive for this failure.
+                _, host, path = _extract_request_details(active_request)
+                provider = infer_provider(host)
+                cur_model = _extract_httpx_model(active_request)
+                directive = dc.request_directive_sync(
+                    {
+                        "kind": "protocol_recovery",
+                        "correlation_id": correlation_id,
+                        "operation_class": OP_CLASS_READ_ONLY,
+                        "error_class": error_class,
+                        "http_status": http_status,
+                        "retry_after": retry_after,
+                        "model": cur_model,
+                        "provider": provider,
+                        "transport": "httpx",
+                        "attempt": reissue_idx + 1,
+                        "operation_context": {
+                            "step_id": parent_step_id,
+                            "parent_correlation_id": parent_corr_id,
+                            "node_name": get_current_node_name(),
+                            "graph_run_id": get_current_graph_run_id(),
+                            "host": host,
+                            "path": path,
+                        },
+                    }
+                )
+                if directive is None or directive.is_fallback:
+                    if caught_exc is not None:
+                        raise caught_exc
+                    return response
+
+                if directive.action == "RETRY":
+                    delay_sec = clamp_retry_delay_sec(directive.parameters)
+                    if delay_sec > 0.0:
+                        time.sleep(delay_sec)
+                    continue
+
+                if directive.action in {"FALLBACK_MODEL", "STEER"}:
+                    rewritten = _apply_httpx_directive_rewrite(
+                        mod,
+                        active_request,
+                        directive,
+                        provider=provider,
+                        host=host,
+                        current_model=cur_model,
+                    )
+                    if rewritten is None:
+                        if caught_exc is not None:
+                            raise caught_exc
+                        return response
+                    active_request = rewritten
+                    continue
+
+                if caught_exc is not None:
+                    raise caught_exc
+                return response
             return response
-        except Exception as exc:
-            status = "ERROR"
-            try:
-                error_class = _classify_httpx_exception(exc, mod)
-                err_resp = getattr(exc, "response", None)
-                if err_resp is not None:
-                    http_status, retry_after = _extract_response_metadata(err_resp)
-            except Exception as inner_exc:
-                log_telemetry_warning("Failed to classify httpx sync exception", inner_exc)
-            raise
-        except BaseException as exc:
-            status = "ERROR"
-            error_class = type(exc).__name__ or "BaseException"
-            raise
         finally:
             _record_inflight_end(worker, correlation_id)
             try:
                 duration_ms = int((time.perf_counter() - start_time) * 1000) if start_time else 0
                 _emit_httpx_telemetry(
-                    request,
+                    active_request,
                     status,
                     duration_ms,
                     parent_corr_id,
@@ -436,37 +615,118 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
         http_status: int | None = None
         error_class: str | None = None
         retry_after: str | None = None
+        proto_ver = _worker_protocol_version(worker)
+        dc = get_active_directive_client(worker) if (canonical and proto_ver != "1.0") else None
+        active_request = request
+
         try:
-            # REQ-2.5, REQ-2.6: await original async send without blocking event loop or mutating payload.
-            response = await orig_async_send(self, request, *args, **kwargs)
-            try:
-                status_code = getattr(response, "status_code", 200)
-                is_int_code = isinstance(status_code, int) and not isinstance(status_code, bool)
-                status = "ERROR" if (is_int_code and status_code >= 400) else "SUCCESS"
-            except Exception:
-                status = "SUCCESS"
-            http_status, retry_after = _extract_response_metadata(response)
+            for reissue_idx in range(DEFAULT_MAX_DIRECTIVE_REISSUES + 1):
+                error_class = None
+                http_status = None
+                retry_after = None
+                caught_exc: Exception | None = None
+                response: Any = None
+                try:
+                    # REQ-2.5, REQ-2.6: await original async send without blocking event loop or mutating payload.
+                    response = await orig_async_send(self, active_request, *args, **kwargs)
+                    try:
+                        status_code = getattr(response, "status_code", 200)
+                        is_int_code = isinstance(status_code, int) and not isinstance(status_code, bool)
+                        status = "ERROR" if (is_int_code and status_code >= 400) else "SUCCESS"
+                    except Exception:
+                        status = "SUCCESS"
+                    http_status, retry_after = _extract_response_metadata(response)
+                    if (
+                        dc is None
+                        or not canonical
+                        or reissue_idx >= DEFAULT_MAX_DIRECTIVE_REISSUES
+                        or not is_recoverable_protocol_failure(http_status, None)
+                    ):
+                        return response
+                except Exception as exc:
+                    status = "ERROR"
+                    caught_exc = exc
+                    try:
+                        error_class = _classify_httpx_exception(exc, mod)
+                        err_resp = getattr(exc, "response", None)
+                        if err_resp is not None:
+                            http_status, retry_after = _extract_response_metadata(err_resp)
+                    except Exception as inner_exc:
+                        log_telemetry_warning("Failed to classify httpx async exception", inner_exc)
+                    if (
+                        dc is None
+                        or not canonical
+                        or reissue_idx >= DEFAULT_MAX_DIRECTIVE_REISSUES
+                        or not is_recoverable_protocol_failure(http_status, error_class)
+                    ):
+                        raise
+                except BaseException as exc:
+                    status = "ERROR"
+                    error_class = type(exc).__name__ or "BaseException"
+                    raise
+
+                _, host, path = _extract_request_details(active_request)
+                provider = infer_provider(host)
+                cur_model = _extract_httpx_model(active_request)
+                directive = await dc.request_directive_async(
+                    {
+                        "kind": "protocol_recovery",
+                        "correlation_id": correlation_id,
+                        "operation_class": OP_CLASS_READ_ONLY,
+                        "error_class": error_class,
+                        "http_status": http_status,
+                        "retry_after": retry_after,
+                        "model": cur_model,
+                        "provider": provider,
+                        "transport": "httpx",
+                        "attempt": reissue_idx + 1,
+                        "operation_context": {
+                            "step_id": parent_step_id,
+                            "parent_correlation_id": parent_corr_id,
+                            "node_name": get_current_node_name(),
+                            "graph_run_id": get_current_graph_run_id(),
+                            "host": host,
+                            "path": path,
+                        },
+                    }
+                )
+                if directive is None or directive.is_fallback:
+                    if caught_exc is not None:
+                        raise caught_exc
+                    return response
+
+                if directive.action == "RETRY":
+                    delay_sec = clamp_retry_delay_sec(directive.parameters)
+                    if delay_sec > 0.0:
+                        await asyncio.sleep(delay_sec)
+                    continue
+
+                if directive.action in {"FALLBACK_MODEL", "STEER"}:
+                    rewritten = _apply_httpx_directive_rewrite(
+                        mod,
+                        active_request,
+                        directive,
+                        provider=provider,
+                        host=host,
+                        current_model=cur_model,
+                    )
+                    if rewritten is None:
+                        if caught_exc is not None:
+                            raise caught_exc
+                        return response
+                    active_request = rewritten
+                    continue
+
+                if caught_exc is not None:
+                    raise caught_exc
+                return response
             return response
-        except Exception as exc:
-            status = "ERROR"
-            try:
-                error_class = _classify_httpx_exception(exc, mod)
-                err_resp = getattr(exc, "response", None)
-                if err_resp is not None:
-                    http_status, retry_after = _extract_response_metadata(err_resp)
-            except Exception as inner_exc:
-                log_telemetry_warning("Failed to classify httpx async exception", inner_exc)
-            raise
-        except BaseException as exc:
-            status = "ERROR"
-            error_class = type(exc).__name__ or "BaseException"
-            raise
         finally:
             _record_inflight_end(worker, correlation_id)
             try:
                 duration_ms = int((time.perf_counter() - start_time) * 1000) if start_time else 0
                 _emit_httpx_telemetry(
-                    request,
+                    active_request,
                     status,
                     duration_ms,
                     parent_corr_id,
