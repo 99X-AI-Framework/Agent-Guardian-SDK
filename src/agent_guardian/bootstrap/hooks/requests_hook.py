@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import functools
 import json
+import sys
 import threading
 import time
 from typing import Any
@@ -30,18 +31,24 @@ from agent_guardian.bootstrap.directive_client import (
     validate_same_provider_fallback,
 )
 from agent_guardian.bootstrap.hook_report import (
+    ARMED_HOOK_REASON,
     HOOK_STATE_ACTIVE,
     HOOK_STATE_FAILED,
     HOOK_STATE_SKIPPED,
     HookStatus,
+    check_module_available,
     detect_package_version,
-    is_missing_module_error,
+    report_late_hook_failure,
 )
+from agent_guardian.bootstrap.lazy_import import when_imported
 from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
 
 
 _PATCH_LOCK = threading.Lock()
 _IS_PATCHED = False
+_ARMED = False
+_WATCH_REGISTERED: set[str] = set()
+_DETECTED_VERSION: str | None = None
 _ORIGINAL_SEND: Any = None
 _PATCHED_SESSION_CLS: Any = None
 _ACTIVE_WORKER: Any = None
@@ -132,7 +139,9 @@ def _extract_prepared_request_details(request: Any) -> tuple[str, str, str, bool
 
 def _classify_requests_exception(exc: BaseException, requests_mod: Any) -> str:
     """Classify requests transport failures, checking Timeout before ConnectionError (ConnectTimeout MRO)."""
-    req_exc = getattr(requests_mod, "exceptions", None)
+    req_exc = getattr(requests_mod, "exceptions", None) if requests_mod is not None else None
+    if req_exc is None:
+        req_exc = sys.modules.get("requests.exceptions")
     if req_exc is not None:
         timeout_cls = getattr(req_exc, "Timeout", None)
         if timeout_cls is not None and isinstance(exc, timeout_cls):
@@ -364,53 +373,26 @@ def _emit_requests_telemetry(
     )
 
 
-def install_requests_hook(worker: Any = None) -> HookStatus:
-    """Idempotently patch requests.Session.send (REQ-1.3, REQ-2.1, REQ-2.3, REQ-2.5, REQ-2.6)."""
-    global _IS_PATCHED, _ORIGINAL_SEND, _PATCHED_SESSION_CLS, _ACTIVE_WORKER
+def _apply_requests_patch(detected_ver: str | None) -> HookStatus:
+    """Patch requests.sessions.Session.send (or requests.Session.send) after import."""
+    global _IS_PATCHED, _ORIGINAL_SEND, _PATCHED_SESSION_CLS
 
-    try:
-        import requests
-    except ModuleNotFoundError as exc:
-        if is_missing_module_error(exc, "requests"):
-            log_telemetry_warning("requests is not available; skipping requests hook", exc)
-            return HookStatus(
-                hook_name="requests",
-                library="requests",
-                detected_version=None,
-                state=HOOK_STATE_SKIPPED,
-                reason="requests not installed",
-            )
-        log_telemetry_warning("requests import failed; marking requests hook FAILED", exc)
-        return HookStatus(
-            hook_name="requests",
-            library="requests",
-            detected_version=detect_package_version("requests"),
-            state=HOOK_STATE_FAILED,
-            reason=f"{type(exc).__name__}: {exc}",
-        )
-    except Exception as exc:
-        log_telemetry_warning("requests import failed; marking requests hook FAILED", exc)
-        return HookStatus(
-            hook_name="requests",
-            library="requests",
-            detected_version=detect_package_version("requests"),
-            state=HOOK_STATE_FAILED,
-            reason=f"{type(exc).__name__}: {exc}",
-        )
-
-    detected_ver = detect_package_version("requests", requests)
+    requests_mod = sys.modules.get("requests")
+    sessions_mod = sys.modules.get("requests.sessions")
+    resolved_ver = detected_ver or detect_package_version("requests", requests_mod)
 
     try:
         with _PATCH_LOCK:
-            _ACTIVE_WORKER = worker
-            session_cls = getattr(requests, "Session", None)
+            session_cls = getattr(sessions_mod, "Session", None) if sessions_mod is not None else None
+            if session_cls is None and requests_mod is not None:
+                session_cls = getattr(requests_mod, "Session", None)
             if session_cls is None or not hasattr(session_cls, "send"):
                 reason = "requests.Session.send attribute missing"
                 log_telemetry_warning(f"requests hook installation failed: {reason}")
                 return HookStatus(
                     hook_name="requests",
                     library="requests",
-                    detected_version=detected_ver,
+                    detected_version=resolved_ver,
                     state=HOOK_STATE_FAILED,
                     reason=reason,
                 )
@@ -419,7 +401,7 @@ def install_requests_hook(worker: Any = None) -> HookStatus:
                 return HookStatus(
                     hook_name="requests",
                     library="requests",
-                    detected_version=detected_ver,
+                    detected_version=resolved_ver,
                     state=HOOK_STATE_ACTIVE,
                     reason=None,
                 )
@@ -472,7 +454,7 @@ def install_requests_hook(worker: Any = None) -> HookStatus:
                         except BaseException as exc:
                             status = "ERROR"
                             caught_exc = exc
-                            error_class = _classify_requests_exception(exc, requests)
+                            error_class = _classify_requests_exception(exc, sys.modules.get("requests"))
                             err_resp = getattr(exc, "response", None)
                             if err_resp is not None:
                                 http_status, retry_after = _extract_response_metadata(err_resp)
@@ -566,7 +548,7 @@ def install_requests_hook(worker: Any = None) -> HookStatus:
             return HookStatus(
                 hook_name="requests",
                 library="requests",
-                detected_version=detected_ver,
+                detected_version=resolved_ver,
                 state=HOOK_STATE_ACTIVE,
                 reason=None,
             )
@@ -575,10 +557,95 @@ def install_requests_hook(worker: Any = None) -> HookStatus:
         return HookStatus(
             hook_name="requests",
             library="requests",
-            detected_version=detected_ver,
+            detected_version=resolved_ver,
             state=HOOK_STATE_FAILED,
             reason=f"{type(exc).__name__}: {exc}",
         )
+
+
+def install_requests_hook(worker: Any = None) -> HookStatus:
+    """Idempotently arm or patch requests.Session.send (REQ-1.3, REQ-2.1, REQ-2.3, REQ-2.5, REQ-2.6)."""
+    global _ARMED, _ACTIVE_WORKER, _DETECTED_VERSION
+
+    avail = check_module_available("requests")
+    if not avail.installed:
+        log_telemetry_warning("requests is not available; skipping requests hook", avail.missing_error)
+        return HookStatus(
+            hook_name="requests",
+            library="requests",
+            detected_version=None,
+            state=HOOK_STATE_SKIPPED,
+            reason="requests not installed",
+        )
+    if avail.error is not None:
+        log_telemetry_warning("requests import failed; marking requests hook FAILED", avail.error)
+        return HookStatus(
+            hook_name="requests",
+            library="requests",
+            detected_version=detect_package_version("requests"),
+            state=HOOK_STATE_FAILED,
+            reason=f"{type(avail.error).__name__}: {avail.error}",
+        )
+
+    loaded_requests = sys.modules.get("requests")
+    detected_ver = detect_package_version("requests", loaded_requests)
+    is_pkg = bool(
+        (avail.spec is not None and getattr(avail.spec, "submodule_search_locations", None))
+        or (loaded_requests is not None and hasattr(loaded_requests, "__path__"))
+    )
+    watch_target = "requests.sessions" if is_pkg else "requests"
+    if loaded_requests is not None and sys.modules.get("requests.sessions") is None and hasattr(loaded_requests, "Session"):
+        watch_target = "requests"
+
+    with _PATCH_LOCK:
+        _ACTIVE_WORKER = worker
+        _ARMED = True
+        _DETECTED_VERSION = detected_ver
+        already_loaded = sys.modules.get(watch_target) is not None
+        need_register = already_loaded or (watch_target not in _WATCH_REGISTERED)
+        if not already_loaded and need_register:
+            _WATCH_REGISTERED.add(watch_target)
+
+    if not need_register:
+        return HookStatus(
+            hook_name="requests",
+            library="requests",
+            detected_version=detected_ver,
+            state=HOOK_STATE_ACTIVE,
+            reason=ARMED_HOOK_REASON,
+        )
+
+    sync_result: list[HookStatus] = []
+    in_install_call = True
+    install_thread = threading.current_thread()
+
+    def _on_requests_imported() -> None:
+        with _PATCH_LOCK:
+            _WATCH_REGISTERED.discard(watch_target)
+            if not _ARMED:
+                return
+            target_worker = _ACTIVE_WORKER
+            ver = _DETECTED_VERSION
+
+        status = _apply_requests_patch(ver)
+        if in_install_call and threading.current_thread() is install_thread:
+            sync_result.append(status)
+        elif status.state == HOOK_STATE_FAILED:
+            report_late_hook_failure(target_worker, status)
+
+    when_imported(watch_target, _on_requests_imported)
+    in_install_call = False
+
+    if sync_result:
+        return sync_result[0]
+
+    return HookStatus(
+        hook_name="requests",
+        library="requests",
+        detected_version=detected_ver,
+        state=HOOK_STATE_ACTIVE,
+        reason=ARMED_HOOK_REASON,
+    )
 
 
 def install_requests_hook_bool(worker: Any = None) -> bool:
@@ -588,7 +655,7 @@ def install_requests_hook_bool(worker: Any = None) -> bool:
 
 def uninstall_requests_hook() -> None:
     """Restore original requests.Session.send method."""
-    global _IS_PATCHED, _ORIGINAL_SEND, _PATCHED_SESSION_CLS, _ACTIVE_WORKER
+    global _IS_PATCHED, _ARMED, _ORIGINAL_SEND, _PATCHED_SESSION_CLS, _ACTIVE_WORKER, _DETECTED_VERSION
 
     with _PATCH_LOCK:
         if _IS_PATCHED and _PATCHED_SESSION_CLS is not None and _ORIGINAL_SEND is not None:
@@ -597,6 +664,8 @@ def uninstall_requests_hook() -> None:
             except Exception:
                 pass
         _IS_PATCHED = False
+        _ARMED = False
         _ORIGINAL_SEND = None
         _PATCHED_SESSION_CLS = None
         _ACTIVE_WORKER = None
+        _DETECTED_VERSION = None

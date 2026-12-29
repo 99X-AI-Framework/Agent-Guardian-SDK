@@ -212,6 +212,7 @@ def _bootstrap() -> None:
             lc_status,
             lg_status,
         ]
+        worker.hook_statuses = list(_BOOTSTRAP_HOOK_STATUSES)
         _ACTIVE_WORKER = worker
     except Exception as exc:
         _log_bootstrap_warning("Bootstrap initialization failed", exc)

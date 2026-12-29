@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 from typing import Any
@@ -37,19 +38,22 @@ from agent_guardian.bootstrap.directive_client import (
     validate_same_provider_fallback,
 )
 from agent_guardian.bootstrap.hook_report import (
+    ARMED_HOOK_REASON,
     HOOK_STATE_ACTIVE,
     HOOK_STATE_FAILED,
     HOOK_STATE_SKIPPED,
     HOOK_STATE_UNSUPPORTED,
     OPENAI_HOOK_NAME,
     HookStatus,
+    check_module_available,
     detect_package_version,
-    is_missing_module_error,
+    report_late_hook_failure,
 )
 from agent_guardian.bootstrap.hooks.langchain_callbacks import (
     DEFAULT_MAX_OUTPUT_CHARS,
     parse_max_output_chars,
 )
+from agent_guardian.bootstrap.lazy_import import when_imported
 from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
 from agent_guardian.contract import MAX_LLM_OUTPUT_SAMPLE_CHARS_V1_1
 
@@ -76,6 +80,9 @@ _EXCEPTION_STATUS_FALLBACK: dict[str, int] = {
 
 _PATCH_LOCK = threading.Lock()
 _IS_PATCHED = False
+_ARMED = False
+_WATCH_REGISTERED: set[str] = set()
+_DETECTED_VERSION: str | None = None
 _ORIGINAL_SYNC_CREATE: Any = None
 _ORIGINAL_ASYNC_CREATE: Any = None
 _PATCHED_SYNC_CLS: Any = None
@@ -460,66 +467,12 @@ def _emit_openai_telemetry(
     )
 
 
-def install_openai_hook(
-    worker: Any = None,
-    max_output_chars: int | str | None = None,
-) -> HookStatus:
-    """Idempotently patch sync and async OpenAI chat.completions.create (REQ-1.3, REQ-2.1..REQ-2.6)."""
+def _apply_openai_patch(detected_ver: str | None) -> HookStatus:
+    """Patch OpenAI Completions.create and AsyncCompletions.create after submodule import."""
     global _IS_PATCHED, _ORIGINAL_SYNC_CREATE, _ORIGINAL_ASYNC_CREATE
-    global _PATCHED_SYNC_CLS, _PATCHED_ASYNC_CLS, _ACTIVE_WORKER, _MAX_OUTPUT_SAMPLE_LEN
+    global _PATCHED_SYNC_CLS, _PATCHED_ASYNC_CLS
 
-    raw_bound = (
-        max_output_chars
-        if max_output_chars is not None
-        else os.environ.get("GUARDIAN_MAX_OUTPUT_CHARS")
-    )
-    resolved_bound = parse_max_output_chars(raw_bound, default=DEFAULT_MAX_OUTPUT_CHARS)
-
-    try:
-        import openai
-    except ModuleNotFoundError as exc:
-        if is_missing_module_error(exc, "openai"):
-            log_telemetry_warning("openai is not available; skipping OpenAI SDK hook", exc)
-            return HookStatus(
-                hook_name=OPENAI_HOOK_NAME,
-                library="openai",
-                detected_version=None,
-                state=HOOK_STATE_SKIPPED,
-                reason="openai not installed",
-            )
-        log_telemetry_warning("openai import failed; marking OpenAI SDK hook FAILED", exc)
-        return HookStatus(
-            hook_name=OPENAI_HOOK_NAME,
-            library="openai",
-            detected_version=detect_package_version("openai"),
-            state=HOOK_STATE_FAILED,
-            reason=f"{type(exc).__name__}: {exc}",
-        )
-    except Exception as exc:
-        log_telemetry_warning("openai import failed; marking OpenAI SDK hook FAILED", exc)
-        return HookStatus(
-            hook_name=OPENAI_HOOK_NAME,
-            library="openai",
-            detected_version=detect_package_version("openai"),
-            state=HOOK_STATE_FAILED,
-            reason=f"{type(exc).__name__}: {exc}",
-        )
-
-    detected_ver = detect_package_version("openai", openai)
-    if not is_supported_openai_version(detected_ver):
-        reason = (
-            f"openai version {detected_ver or 'unknown'} outside supported range "
-            f"{SUPPORTED_OPENAI_RANGE}; falling back to HTTP transport hook"
-        )
-        log_telemetry_warning(reason)
-        return HookStatus(
-            hook_name=OPENAI_HOOK_NAME,
-            library="openai",
-            detected_version=detected_ver,
-            state=HOOK_STATE_UNSUPPORTED,
-            reason=reason,
-        )
-
+    resolved_ver = detected_ver or detect_package_version("openai", sys.modules.get("openai"))
     try:
         from openai.resources.chat.completions import AsyncCompletions, Completions
     except Exception as exc:
@@ -527,23 +480,20 @@ def install_openai_hook(
         return HookStatus(
             hook_name=OPENAI_HOOK_NAME,
             library="openai",
-            detected_version=detected_ver,
+            detected_version=resolved_ver,
             state=HOOK_STATE_FAILED,
             reason=f"{type(exc).__name__}: {exc}",
         )
 
     try:
         with _PATCH_LOCK:
-            _ACTIVE_WORKER = worker
-            _MAX_OUTPUT_SAMPLE_LEN = resolved_bound
-
             if not hasattr(Completions, "create") or not hasattr(AsyncCompletions, "create"):
                 reason = "Completions.create or AsyncCompletions.create missing"
                 log_telemetry_warning(f"OpenAI hook installation failed: {reason}")
                 return HookStatus(
                     hook_name=OPENAI_HOOK_NAME,
                     library="openai",
-                    detected_version=detected_ver,
+                    detected_version=resolved_ver,
                     state=HOOK_STATE_FAILED,
                     reason=reason,
                 )
@@ -552,7 +502,7 @@ def install_openai_hook(
                 return HookStatus(
                     hook_name=OPENAI_HOOK_NAME,
                     library="openai",
-                    detected_version=detected_ver,
+                    detected_version=resolved_ver,
                     state=HOOK_STATE_ACTIVE,
                     reason=None,
                 )
@@ -911,7 +861,7 @@ def install_openai_hook(
             return HookStatus(
                 hook_name=OPENAI_HOOK_NAME,
                 library="openai",
-                detected_version=detected_ver,
+                detected_version=resolved_ver,
                 state=HOOK_STATE_ACTIVE,
                 reason=None,
             )
@@ -920,10 +870,118 @@ def install_openai_hook(
         return HookStatus(
             hook_name=OPENAI_HOOK_NAME,
             library="openai",
-            detected_version=detected_ver,
+            detected_version=resolved_ver,
             state=HOOK_STATE_FAILED,
             reason=f"{type(exc).__name__}: {exc}",
         )
+
+
+def install_openai_hook(
+    worker: Any = None,
+    max_output_chars: int | str | None = None,
+) -> HookStatus:
+    """Idempotently arm or patch sync and async OpenAI chat.completions.create (REQ-1.3, REQ-2.1..REQ-2.6)."""
+    global _ARMED, _ACTIVE_WORKER, _MAX_OUTPUT_SAMPLE_LEN, _DETECTED_VERSION
+
+    raw_bound = (
+        max_output_chars
+        if max_output_chars is not None
+        else os.environ.get("GUARDIAN_MAX_OUTPUT_CHARS")
+    )
+    resolved_bound = parse_max_output_chars(raw_bound, default=DEFAULT_MAX_OUTPUT_CHARS)
+
+    avail = check_module_available("openai")
+    if not avail.installed:
+        log_telemetry_warning("openai is not available; skipping OpenAI SDK hook", avail.missing_error)
+        return HookStatus(
+            hook_name=OPENAI_HOOK_NAME,
+            library="openai",
+            detected_version=None,
+            state=HOOK_STATE_SKIPPED,
+            reason="openai not installed",
+        )
+    if avail.error is not None:
+        log_telemetry_warning("openai import failed; marking OpenAI SDK hook FAILED", avail.error)
+        return HookStatus(
+            hook_name=OPENAI_HOOK_NAME,
+            library="openai",
+            detected_version=detect_package_version("openai"),
+            state=HOOK_STATE_FAILED,
+            reason=f"{type(avail.error).__name__}: {avail.error}",
+        )
+
+    loaded_openai = sys.modules.get("openai")
+    detected_ver = detect_package_version("openai", loaded_openai)
+    if not is_supported_openai_version(detected_ver):
+        reason = (
+            f"openai version {detected_ver or 'unknown'} outside supported range "
+            f"{SUPPORTED_OPENAI_RANGE}; falling back to HTTP transport hook"
+        )
+        log_telemetry_warning(reason)
+        return HookStatus(
+            hook_name=OPENAI_HOOK_NAME,
+            library="openai",
+            detected_version=detected_ver,
+            state=HOOK_STATE_UNSUPPORTED,
+            reason=reason,
+        )
+
+    is_pkg = bool(
+        (avail.spec is not None and getattr(avail.spec, "submodule_search_locations", None))
+        or (loaded_openai is not None and hasattr(loaded_openai, "__path__"))
+    )
+    watch_target = "openai.resources.chat.completions" if is_pkg else "openai"
+
+    with _PATCH_LOCK:
+        _ACTIVE_WORKER = worker
+        _MAX_OUTPUT_SAMPLE_LEN = resolved_bound
+        _ARMED = True
+        _DETECTED_VERSION = detected_ver
+        already_loaded = sys.modules.get(watch_target) is not None
+        need_register = already_loaded or (watch_target not in _WATCH_REGISTERED)
+        if not already_loaded and need_register:
+            _WATCH_REGISTERED.add(watch_target)
+
+    if not need_register:
+        return HookStatus(
+            hook_name=OPENAI_HOOK_NAME,
+            library="openai",
+            detected_version=detected_ver,
+            state=HOOK_STATE_ACTIVE,
+            reason=ARMED_HOOK_REASON,
+        )
+
+    sync_result: list[HookStatus] = []
+    in_install_call = True
+    install_thread = threading.current_thread()
+
+    def _on_openai_imported() -> None:
+        with _PATCH_LOCK:
+            _WATCH_REGISTERED.discard(watch_target)
+            if not _ARMED:
+                return
+            target_worker = _ACTIVE_WORKER
+            ver = _DETECTED_VERSION
+
+        status = _apply_openai_patch(ver)
+        if in_install_call and threading.current_thread() is install_thread:
+            sync_result.append(status)
+        elif status.state == HOOK_STATE_FAILED:
+            report_late_hook_failure(target_worker, status)
+
+    when_imported(watch_target, _on_openai_imported)
+    in_install_call = False
+
+    if sync_result:
+        return sync_result[0]
+
+    return HookStatus(
+        hook_name=OPENAI_HOOK_NAME,
+        library="openai",
+        detected_version=detected_ver,
+        state=HOOK_STATE_ACTIVE,
+        reason=ARMED_HOOK_REASON,
+    )
 
 
 def install_openai_hook_bool(
@@ -936,8 +994,8 @@ def install_openai_hook_bool(
 
 def uninstall_openai_hook() -> None:
     """Restore original OpenAI Completions.create and AsyncCompletions.create methods."""
-    global _IS_PATCHED, _ORIGINAL_SYNC_CREATE, _ORIGINAL_ASYNC_CREATE
-    global _PATCHED_SYNC_CLS, _PATCHED_ASYNC_CLS, _ACTIVE_WORKER, _MAX_OUTPUT_SAMPLE_LEN
+    global _IS_PATCHED, _ARMED, _ORIGINAL_SYNC_CREATE, _ORIGINAL_ASYNC_CREATE
+    global _PATCHED_SYNC_CLS, _PATCHED_ASYNC_CLS, _ACTIVE_WORKER, _MAX_OUTPUT_SAMPLE_LEN, _DETECTED_VERSION
 
     with _PATCH_LOCK:
         if _IS_PATCHED:
@@ -949,9 +1007,11 @@ def uninstall_openai_hook() -> None:
             except Exception:
                 pass
         _IS_PATCHED = False
+        _ARMED = False
         _ORIGINAL_SYNC_CREATE = None
         _ORIGINAL_ASYNC_CREATE = None
         _PATCHED_SYNC_CLS = None
         _PATCHED_ASYNC_CLS = None
         _ACTIVE_WORKER = None
+        _DETECTED_VERSION = None
         _MAX_OUTPUT_SAMPLE_LEN = DEFAULT_MAX_OUTPUT_CHARS

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import functools
 import json
 import os
+import sys
 import threading
 import time
 from typing import Any
@@ -29,18 +30,25 @@ from agent_guardian.bootstrap.directive_client import (
     normalize_operation_class,
 )
 from agent_guardian.bootstrap.hook_report import (
+    ARMED_HOOK_REASON,
     HOOK_STATE_ACTIVE,
     HOOK_STATE_FAILED,
     HOOK_STATE_SKIPPED,
     HookStatus,
+    check_module_available,
     detect_package_version,
-    is_missing_module_error,
+    report_late_hook_failure,
 )
+from agent_guardian.bootstrap.lazy_import import when_imported
 from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
 
 
 _PATCH_LOCK = threading.Lock()
 _IS_PATCHED = False
+_ARMED = False
+_WATCH_REGISTERED: set[str] = set()
+_DETECTED_VERSION: str | None = None
+_PATCHED_BASE_TOOL_CLS: Any = None
 _ORIGINAL_INVOKE: Any = None
 _ORIGINAL_AINVOKE: Any = None
 _ACTIVE_WORKER: Any = None
@@ -424,76 +432,42 @@ def run_spike_i03() -> dict[str, bool]:
     }
 
 
-def install_langchain_hook(
-    worker: Any = None,
-    max_output_chars: int | str | None = None,
-) -> HookStatus:
-    """Part B: Idempotently patch BaseTool.invoke and BaseTool.ainvoke (REQ-1.3, REQ-3.2)."""
-    global _IS_PATCHED, _ORIGINAL_INVOKE, _ORIGINAL_AINVOKE, _ACTIVE_WORKER, _MAX_OUTPUT_SAMPLE_LEN
+def _apply_langchain_patch(detected_ver: str | None) -> HookStatus:
+    """Patch langchain_core.tools.BaseTool.invoke and ainvoke after submodule import."""
+    global _IS_PATCHED, _ORIGINAL_INVOKE, _ORIGINAL_AINVOKE, _PATCHED_BASE_TOOL_CLS
 
-    raw_bound = (
-        max_output_chars
-        if max_output_chars is not None
-        else os.environ.get("GUARDIAN_MAX_OUTPUT_CHARS")
-    )
-    resolved_bound = parse_max_output_chars(raw_bound, default=DEFAULT_MAX_OUTPUT_CHARS)
-
-    with _PATCH_LOCK:
-        _MAX_OUTPUT_SAMPLE_LEN = resolved_bound
-
+    resolved_ver = detected_ver or detect_package_version("langchain-core", sys.modules.get("langchain_core"))
     try:
-        import langchain_core
         from langchain_core.tools import BaseTool
-    except ModuleNotFoundError as exc:
-        if is_missing_module_error(exc, "langchain_core"):
-            log_telemetry_warning("langchain_core is not available; skipping LangChain tool hook", exc)
-            return HookStatus(
-                hook_name="langchain",
-                library="langchain-core",
-                detected_version=None,
-                state=HOOK_STATE_SKIPPED,
-                reason="langchain-core not installed",
-            )
-        log_telemetry_warning("langchain_core import failed; marking LangChain hook FAILED", exc)
-        return HookStatus(
-            hook_name="langchain",
-            library="langchain-core",
-            detected_version=detect_package_version("langchain-core"),
-            state=HOOK_STATE_FAILED,
-            reason=f"{type(exc).__name__}: {exc}",
-        )
     except Exception as exc:
-        log_telemetry_warning("langchain_core import failed; marking LangChain hook FAILED", exc)
+        log_telemetry_warning("langchain_core.tools import failed; marking LangChain hook FAILED", exc)
         return HookStatus(
             hook_name="langchain",
             library="langchain-core",
-            detected_version=detect_package_version("langchain-core"),
+            detected_version=resolved_ver,
             state=HOOK_STATE_FAILED,
             reason=f"{type(exc).__name__}: {exc}",
         )
-
-    detected_ver = detect_package_version("langchain-core", langchain_core)
 
     try:
         with _PATCH_LOCK:
-            _ACTIVE_WORKER = worker
-            _MAX_OUTPUT_SAMPLE_LEN = resolved_bound
             if not hasattr(BaseTool, "invoke") or not hasattr(BaseTool, "ainvoke"):
                 reason = "BaseTool.invoke or BaseTool.ainvoke missing"
                 log_telemetry_warning(f"LangChain hook installation failed: {reason}")
                 return HookStatus(
                     hook_name="langchain",
                     library="langchain-core",
-                    detected_version=detected_ver,
+                    detected_version=resolved_ver,
                     state=HOOK_STATE_FAILED,
                     reason=reason,
                 )
             if _IS_PATCHED or getattr(BaseTool.invoke, "_agent_guardian_patched", False):
                 _IS_PATCHED = True
+                _PATCHED_BASE_TOOL_CLS = BaseTool
                 return HookStatus(
                     hook_name="langchain",
                     library="langchain-core",
-                    detected_version=detected_ver,
+                    detected_version=resolved_ver,
                     state=HOOK_STATE_ACTIVE,
                     reason=None,
                 )
@@ -747,11 +721,12 @@ def install_langchain_hook(
 
             BaseTool.invoke = patched_invoke  # type: ignore[method-assign]
             BaseTool.ainvoke = patched_ainvoke  # type: ignore[method-assign]
+            _PATCHED_BASE_TOOL_CLS = BaseTool
             _IS_PATCHED = True
             return HookStatus(
                 hook_name="langchain",
                 library="langchain-core",
-                detected_version=detected_ver,
+                detected_version=resolved_ver,
                 state=HOOK_STATE_ACTIVE,
                 reason=None,
             )
@@ -760,10 +735,107 @@ def install_langchain_hook(
         return HookStatus(
             hook_name="langchain",
             library="langchain-core",
-            detected_version=detected_ver,
+            detected_version=resolved_ver,
             state=HOOK_STATE_FAILED,
             reason=f"{type(exc).__name__}: {exc}",
         )
+
+
+def install_langchain_hook(
+    worker: Any = None,
+    max_output_chars: int | str | None = None,
+) -> HookStatus:
+    """Part B: Idempotently arm or patch BaseTool.invoke and BaseTool.ainvoke (REQ-1.3, REQ-3.2)."""
+    global _ARMED, _ACTIVE_WORKER, _MAX_OUTPUT_SAMPLE_LEN, _DETECTED_VERSION
+
+    raw_bound = (
+        max_output_chars
+        if max_output_chars is not None
+        else os.environ.get("GUARDIAN_MAX_OUTPUT_CHARS")
+    )
+    resolved_bound = parse_max_output_chars(raw_bound, default=DEFAULT_MAX_OUTPUT_CHARS)
+
+    with _PATCH_LOCK:
+        _MAX_OUTPUT_SAMPLE_LEN = resolved_bound
+
+    avail = check_module_available("langchain_core")
+    if not avail.installed:
+        log_telemetry_warning("langchain_core is not available; skipping LangChain tool hook", avail.missing_error)
+        return HookStatus(
+            hook_name="langchain",
+            library="langchain-core",
+            detected_version=None,
+            state=HOOK_STATE_SKIPPED,
+            reason="langchain-core not installed",
+        )
+    if avail.error is not None:
+        log_telemetry_warning("langchain_core import failed; marking LangChain hook FAILED", avail.error)
+        return HookStatus(
+            hook_name="langchain",
+            library="langchain-core",
+            detected_version=detect_package_version("langchain-core"),
+            state=HOOK_STATE_FAILED,
+            reason=f"{type(avail.error).__name__}: {avail.error}",
+        )
+
+    loaded_lc = sys.modules.get("langchain_core")
+    detected_ver = detect_package_version("langchain-core", loaded_lc)
+    is_pkg = bool(
+        (avail.spec is not None and getattr(avail.spec, "submodule_search_locations", None))
+        or (loaded_lc is not None and hasattr(loaded_lc, "__path__"))
+    )
+    watch_target = "langchain_core.tools" if is_pkg else "langchain_core"
+
+    with _PATCH_LOCK:
+        _ACTIVE_WORKER = worker
+        _MAX_OUTPUT_SAMPLE_LEN = resolved_bound
+        _ARMED = True
+        _DETECTED_VERSION = detected_ver
+        already_loaded = sys.modules.get(watch_target) is not None
+        need_register = already_loaded or (watch_target not in _WATCH_REGISTERED)
+        if not already_loaded and need_register:
+            _WATCH_REGISTERED.add(watch_target)
+
+    if not need_register:
+        return HookStatus(
+            hook_name="langchain",
+            library="langchain-core",
+            detected_version=detected_ver,
+            state=HOOK_STATE_ACTIVE,
+            reason=ARMED_HOOK_REASON,
+        )
+
+    sync_result: list[HookStatus] = []
+    in_install_call = True
+    install_thread = threading.current_thread()
+
+    def _on_langchain_imported() -> None:
+        with _PATCH_LOCK:
+            _WATCH_REGISTERED.discard(watch_target)
+            if not _ARMED:
+                return
+            target_worker = _ACTIVE_WORKER
+            ver = _DETECTED_VERSION
+
+        status = _apply_langchain_patch(ver)
+        if in_install_call and threading.current_thread() is install_thread:
+            sync_result.append(status)
+        elif status.state == HOOK_STATE_FAILED:
+            report_late_hook_failure(target_worker, status)
+
+    when_imported(watch_target, _on_langchain_imported)
+    in_install_call = False
+
+    if sync_result:
+        return sync_result[0]
+
+    return HookStatus(
+        hook_name="langchain",
+        library="langchain-core",
+        detected_version=detected_ver,
+        state=HOOK_STATE_ACTIVE,
+        reason=ARMED_HOOK_REASON,
+    )
 
 
 def install_langchain_hook_bool(
@@ -786,22 +858,24 @@ def install_langgraph_hook(
 
 
 def uninstall_langchain_hook() -> None:
-    """Restore original BaseTool.invoke and BaseTool.ainvoke methods."""
-    global _IS_PATCHED, _ORIGINAL_INVOKE, _ORIGINAL_AINVOKE, _ACTIVE_WORKER, _MAX_OUTPUT_SAMPLE_LEN
-
-    try:
-        from langchain_core.tools import BaseTool
-    except Exception:
-        with _PATCH_LOCK:
-            _IS_PATCHED = False
-            _ACTIVE_WORKER = None
-            _MAX_OUTPUT_SAMPLE_LEN = DEFAULT_MAX_OUTPUT_CHARS
-        return
+    """Restore original BaseTool.invoke and BaseTool.ainvoke methods without importing langchain_core."""
+    global _IS_PATCHED, _ARMED, _ORIGINAL_INVOKE, _ORIGINAL_AINVOKE, _PATCHED_BASE_TOOL_CLS
+    global _ACTIVE_WORKER, _MAX_OUTPUT_SAMPLE_LEN, _DETECTED_VERSION
 
     with _PATCH_LOCK:
-        if _IS_PATCHED and _ORIGINAL_INVOKE is not None and _ORIGINAL_AINVOKE is not None:
-            BaseTool.invoke = _ORIGINAL_INVOKE  # type: ignore[method-assign]
-            BaseTool.ainvoke = _ORIGINAL_AINVOKE  # type: ignore[method-assign]
+        if _IS_PATCHED and _PATCHED_BASE_TOOL_CLS is not None:
+            try:
+                if _ORIGINAL_INVOKE is not None:
+                    _PATCHED_BASE_TOOL_CLS.invoke = _ORIGINAL_INVOKE
+                if _ORIGINAL_AINVOKE is not None:
+                    _PATCHED_BASE_TOOL_CLS.ainvoke = _ORIGINAL_AINVOKE
+            except Exception:
+                pass
         _IS_PATCHED = False
+        _ARMED = False
+        _PATCHED_BASE_TOOL_CLS = None
+        _ORIGINAL_INVOKE = None
+        _ORIGINAL_AINVOKE = None
         _ACTIVE_WORKER = None
+        _DETECTED_VERSION = None
         _MAX_OUTPUT_SAMPLE_LEN = DEFAULT_MAX_OUTPUT_CHARS

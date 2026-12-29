@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import builtins
 from dataclasses import dataclass
 import importlib.metadata
+import importlib.util
+import sys
 from typing import Any, Sequence
+
+from agent_guardian.bootstrap.safety import log_telemetry_warning
 
 
 HOOK_STATE_ACTIVE = "ACTIVE"
@@ -32,6 +37,89 @@ PROTOCOL_HOOK_NAMES = frozenset({HTTPX_HOOK_NAME, REQUESTS_HOOK_NAME, OPENAI_HOO
 LANGCHAIN_HOOK_NAME = "langchain"
 LANGGRAPH_HOOK_NAME = "langgraph"
 PROTOCOL_V1_0_UNAVAILABLE_NOTE = "report unavailable (protocol 1.0)"
+ARMED_HOOK_REASON = "armed: attaches when the agent imports it"
+
+_BUILTIN_IMPORT = builtins.__import__
+
+
+@dataclass(frozen=True)
+class ModuleAvailability:
+    """Result of a startup library availability check that avoids importing the library."""
+
+    installed: bool
+    already_loaded: bool
+    spec: Any = None
+    error: BaseException | None = None
+    missing_error: ModuleNotFoundError | None = None
+
+
+def check_module_available(module_name: str) -> ModuleAvailability:
+    """Check whether *module_name* is installed via importlib.util.find_spec without importing it."""
+    loaded = sys.modules.get(module_name)
+    if loaded is not None:
+        return ModuleAvailability(
+            installed=True,
+            already_loaded=True,
+            spec=getattr(loaded, "__spec__", None),
+        )
+
+    # Respect custom builtins.__import__ overrides (e.g. import blockers or unit-test stubs).
+    if builtins.__import__ is not _BUILTIN_IMPORT:
+        try:
+            builtins.__import__(module_name)
+        except ModuleNotFoundError as exc:
+            if is_missing_module_error(exc, module_name):
+                return ModuleAvailability(installed=False, already_loaded=False, missing_error=exc)
+            return ModuleAvailability(installed=True, already_loaded=False, error=exc)
+        except Exception as exc:
+            return ModuleAvailability(installed=True, already_loaded=False, error=exc)
+        loaded_after = sys.modules.get(module_name)
+        return ModuleAvailability(
+            installed=True,
+            already_loaded=loaded_after is not None,
+            spec=getattr(loaded_after, "__spec__", None),
+        )
+
+    try:
+        spec = importlib.util.find_spec(module_name)
+    except ModuleNotFoundError as exc:
+        if is_missing_module_error(exc, module_name):
+            return ModuleAvailability(installed=False, already_loaded=False, missing_error=exc)
+        return ModuleAvailability(installed=True, already_loaded=False, error=exc)
+    except Exception as exc:
+        return ModuleAvailability(installed=True, already_loaded=False, error=exc)
+
+    if spec is None:
+        return ModuleAvailability(installed=False, already_loaded=False)
+    return ModuleAvailability(installed=True, already_loaded=False, spec=spec)
+
+
+def report_late_hook_failure(worker: Any, failed_status: HookStatus) -> None:
+    """Emit a follow-up BOOTSTRAP_STATUS with FAILED/REDUCED when deferred patching fails."""
+    if worker is None:
+        return
+    try:
+        if hasattr(worker, "report_hook_status_update") and callable(worker.report_hook_status_update):
+            worker.report_hook_status_update(failed_status)
+            return
+        if hasattr(worker, "report_bootstrap_status") and callable(worker.report_bootstrap_status):
+            existing = list(getattr(worker, "hook_statuses", []) or [])
+            updated: list[HookStatus] = []
+            replaced = False
+            for item in existing:
+                if isinstance(item, HookStatus) and item.hook_name == failed_status.hook_name:
+                    updated.append(failed_status)
+                    replaced = True
+                elif isinstance(item, HookStatus):
+                    updated.append(item)
+            if not replaced:
+                updated.append(failed_status)
+            worker.report_bootstrap_status(updated)
+    except Exception as exc:
+        log_telemetry_warning(
+            f"Failed to report late hook failure for {failed_status.hook_name!r}",
+            exc,
+        )
 
 
 def is_missing_module_error(exc: ModuleNotFoundError, root_module: str) -> bool:

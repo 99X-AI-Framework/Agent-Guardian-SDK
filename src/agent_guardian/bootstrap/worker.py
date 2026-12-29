@@ -132,6 +132,7 @@ class Worker:
 
         self._counter_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
+        self._hook_status_lock = threading.Lock()
         self._inflight_lock = threading.Lock()
         self._inflight_requests: dict[str, float] = {}
         self._seq = 0
@@ -141,6 +142,8 @@ class Worker:
         self._shutdown_done = False
         self._exit_status = 0  # REQ-1.8: default normal exit status is 0 unless exit/exception hooks record otherwise
         self.hook_statuses: list[HookStatus] = []
+        self._late_hook_updates: dict[str, HookStatus] = {}
+        self._checkpointer_detected = False
         self.bootstrap_evaluation: BootstrapEvaluation | None = None
         self.bootstrap_report_note: str | None = None
         self._stop_event = threading.Event()
@@ -295,13 +298,24 @@ class Worker:
 
         When running protocol 1.0, skips wire emission and records 'report unavailable (protocol 1.0)'.
         """
-        hook_list = list(hooks)
-        evaluation = evaluate_hook_report(
-            hook_list,
-            checkpointer_detected=checkpointer_detected,
-        )
-        self.hook_statuses = hook_list
-        self.bootstrap_evaluation = evaluation
+        with self._hook_status_lock:
+            self._checkpointer_detected = bool(checkpointer_detected)
+            merged_hooks: list[HookStatus] = []
+            seen_names: set[str] = set()
+            for item in hooks:
+                override = self._late_hook_updates.get(item.hook_name)
+                merged_hooks.append(override if override is not None else item)
+                seen_names.add(item.hook_name)
+            for name, override in self._late_hook_updates.items():
+                if name not in seen_names:
+                    merged_hooks.append(override)
+            hook_list = merged_hooks
+            evaluation = evaluate_hook_report(
+                hook_list,
+                checkpointer_detected=self._checkpointer_detected,
+            )
+            self.hook_statuses = hook_list
+            self.bootstrap_evaluation = evaluation
 
         if self.protocol_version == "1.0":
             self.bootstrap_report_note = PROTOCOL_V1_0_UNAVAILABLE_NOTE
@@ -323,6 +337,28 @@ class Worker:
         envelope = self.build_envelope("BOOTSTRAP_STATUS", payload, step_id="step-0")
         self.sender.enqueue(envelope)
         return envelope
+
+    @safe_telemetry
+    def report_hook_status_update(self, updated_status: HookStatus) -> dict[str, Any] | None:
+        """Update one hook's status after a late lazy-patch outcome and emit a follow-up BOOTSTRAP_STATUS."""
+        with self._hook_status_lock:
+            self._late_hook_updates[updated_status.hook_name] = updated_status
+            updated_hooks: list[HookStatus] = []
+            replaced = False
+            for item in self.hook_statuses:
+                if item.hook_name == updated_status.hook_name:
+                    updated_hooks.append(updated_status)
+                    replaced = True
+                else:
+                    updated_hooks.append(item)
+            if not replaced:
+                updated_hooks.append(updated_status)
+            checkpointer_detected = self._checkpointer_detected
+
+        return self.report_bootstrap_status(
+            updated_hooks,
+            checkpointer_detected=checkpointer_detected,
+        )
 
     def _heartbeat_loop(self) -> None:
         while not self._stop_event.wait(timeout=self.heartbeat_interval):

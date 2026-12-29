@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import functools
 import json
+import sys
 import threading
 import time
 from typing import Any
@@ -31,18 +32,24 @@ from agent_guardian.bootstrap.directive_client import (
     validate_same_provider_fallback,
 )
 from agent_guardian.bootstrap.hook_report import (
+    ARMED_HOOK_REASON,
     HOOK_STATE_ACTIVE,
     HOOK_STATE_FAILED,
     HOOK_STATE_SKIPPED,
     HookStatus,
+    check_module_available,
     detect_package_version,
-    is_missing_module_error,
+    report_late_hook_failure,
 )
+from agent_guardian.bootstrap.lazy_import import when_imported
 from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
 
 
 _PATCH_LOCK = threading.Lock()
 _IS_PATCHED = False
+_ARMED = False
+_WATCH_REGISTERED: set[str] = set()
+_DETECTED_VERSION: str | None = None
 _ORIGINAL_SENDS: list[tuple[Any, Any, Any]] = []
 _ACTIVE_WORKER: Any = None
 
@@ -749,47 +756,15 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
     return (mod, orig_sync_send, orig_async_send)
 
 
-def install_httpx_hook(worker: Any = None) -> HookStatus:
-    """Idempotently patch httpx (and httpx2 if installed) Client.send and AsyncClient.send (REQ-1.3)."""
-    global _IS_PATCHED, _ACTIVE_WORKER
+def _apply_httpx_patch(mod: Any, detected_ver: str | None) -> HookStatus:
+    """Patch httpx.Client.send and httpx.AsyncClient.send on an already-imported module."""
+    global _IS_PATCHED
 
-    try:
-        import httpx
-    except ModuleNotFoundError as exc:
-        if is_missing_module_error(exc, "httpx"):
-            log_telemetry_warning("httpx is not available; skipping HTTPX hook", exc)
-            return HookStatus(
-                hook_name="httpx",
-                library="httpx",
-                detected_version=None,
-                state=HOOK_STATE_SKIPPED,
-                reason="httpx not installed",
-            )
-        log_telemetry_warning("httpx import failed; marking HTTPX hook FAILED", exc)
-        return HookStatus(
-            hook_name="httpx",
-            library="httpx",
-            detected_version=detect_package_version("httpx"),
-            state=HOOK_STATE_FAILED,
-            reason=f"{type(exc).__name__}: {exc}",
-        )
-    except Exception as exc:
-        log_telemetry_warning("httpx import failed; marking HTTPX hook FAILED", exc)
-        return HookStatus(
-            hook_name="httpx",
-            library="httpx",
-            detected_version=detect_package_version("httpx"),
-            state=HOOK_STATE_FAILED,
-            reason=f"{type(exc).__name__}: {exc}",
-        )
-
-    detected_ver = detect_package_version("httpx", httpx)
-
+    resolved_ver = detected_ver or detect_package_version("httpx", mod)
     try:
         with _PATCH_LOCK:
-            _ACTIVE_WORKER = worker
-            client_cls = getattr(httpx, "Client", None)
-            async_client_cls = getattr(httpx, "AsyncClient", None)
+            client_cls = getattr(mod, "Client", None)
+            async_client_cls = getattr(mod, "AsyncClient", None)
             if (
                 client_cls is None
                 or async_client_cls is None
@@ -801,7 +776,7 @@ def install_httpx_hook(worker: Any = None) -> HookStatus:
                 return HookStatus(
                     hook_name="httpx",
                     library="httpx",
-                    detected_version=detected_ver,
+                    detected_version=resolved_ver,
                     state=HOOK_STATE_FAILED,
                     reason=reason,
                 )
@@ -810,29 +785,20 @@ def install_httpx_hook(worker: Any = None) -> HookStatus:
                 return HookStatus(
                     hook_name="httpx",
                     library="httpx",
-                    detected_version=detected_ver,
+                    detected_version=resolved_ver,
                     state=HOOK_STATE_ACTIVE,
                     reason=None,
                 )
 
-            modules: list[Any] = [httpx]
-            try:
-                import httpx2  # type: ignore[import-not-found]
-
-                modules.append(httpx2)
-            except Exception:
-                pass
-
-            for mod in modules:
-                record = _patch_httpx_module(mod)
-                if record is not None:
-                    _ORIGINAL_SENDS.append(record)
+            record = _patch_httpx_module(mod)
+            if record is not None:
+                _ORIGINAL_SENDS.append(record)
 
             _IS_PATCHED = True
             return HookStatus(
                 hook_name="httpx",
                 library="httpx",
-                detected_version=detected_ver,
+                detected_version=resolved_ver,
                 state=HOOK_STATE_ACTIVE,
                 reason=None,
             )
@@ -841,10 +807,143 @@ def install_httpx_hook(worker: Any = None) -> HookStatus:
         return HookStatus(
             hook_name="httpx",
             library="httpx",
-            detected_version=detected_ver,
+            detected_version=resolved_ver,
             state=HOOK_STATE_FAILED,
             reason=f"{type(exc).__name__}: {exc}",
         )
+
+
+def _apply_httpx2_patch(mod: Any) -> None:
+    """Best-effort patch of optional httpx2 Client.send and AsyncClient.send."""
+    try:
+        with _PATCH_LOCK:
+            if not _ARMED:
+                return
+            record = _patch_httpx_module(mod)
+            if record is not None:
+                _ORIGINAL_SENDS.append(record)
+    except Exception as exc:
+        log_telemetry_warning("HTTPX2 hook installation failed", exc)
+
+
+def _arm_httpx2_if_available() -> None:
+    """Cheaply arm optional httpx2 support without importing httpx2 at startup."""
+    try:
+        avail2 = check_module_available("httpx2")
+    except Exception:
+        return
+    if not avail2.installed or avail2.error is not None:
+        return
+
+    with _PATCH_LOCK:
+        already_loaded = sys.modules.get("httpx2") is not None
+        if not already_loaded:
+            if "httpx2" in _WATCH_REGISTERED:
+                return
+            _WATCH_REGISTERED.add("httpx2")
+
+    def _on_httpx2_imported() -> None:
+        with _PATCH_LOCK:
+            _WATCH_REGISTERED.discard("httpx2")
+            if not _ARMED:
+                return
+        mod2 = sys.modules.get("httpx2")
+        if mod2 is not None:
+            _apply_httpx2_patch(mod2)
+
+    when_imported("httpx2", _on_httpx2_imported)
+
+
+def install_httpx_hook(worker: Any = None) -> HookStatus:
+    """Idempotently arm or patch httpx (and httpx2 if installed) Client.send and AsyncClient.send (REQ-1.3)."""
+    global _ARMED, _ACTIVE_WORKER, _DETECTED_VERSION
+
+    avail = check_module_available("httpx")
+    if not avail.installed:
+        log_telemetry_warning("httpx is not available; skipping HTTPX hook", avail.missing_error)
+        return HookStatus(
+            hook_name="httpx",
+            library="httpx",
+            detected_version=None,
+            state=HOOK_STATE_SKIPPED,
+            reason="httpx not installed",
+        )
+    if avail.error is not None:
+        log_telemetry_warning("httpx import failed; marking HTTPX hook FAILED", avail.error)
+        return HookStatus(
+            hook_name="httpx",
+            library="httpx",
+            detected_version=detect_package_version("httpx"),
+            state=HOOK_STATE_FAILED,
+            reason=f"{type(avail.error).__name__}: {avail.error}",
+        )
+
+    loaded_httpx = sys.modules.get("httpx")
+    detected_ver = detect_package_version("httpx", loaded_httpx)
+
+    with _PATCH_LOCK:
+        _ACTIVE_WORKER = worker
+        _ARMED = True
+        _DETECTED_VERSION = detected_ver
+        already_loaded = sys.modules.get("httpx") is not None
+        need_register = already_loaded or ("httpx" not in _WATCH_REGISTERED)
+        if not already_loaded and need_register:
+            _WATCH_REGISTERED.add("httpx")
+
+    _arm_httpx2_if_available()
+
+    if not need_register:
+        return HookStatus(
+            hook_name="httpx",
+            library="httpx",
+            detected_version=detected_ver,
+            state=HOOK_STATE_ACTIVE,
+            reason=ARMED_HOOK_REASON,
+        )
+
+    sync_result: list[HookStatus] = []
+    in_install_call = True
+    install_thread = threading.current_thread()
+
+    def _on_httpx_imported() -> None:
+        with _PATCH_LOCK:
+            _WATCH_REGISTERED.discard("httpx")
+            if not _ARMED:
+                return
+            target_worker = _ACTIVE_WORKER
+            ver = _DETECTED_VERSION
+
+        mod = sys.modules.get("httpx")
+        if mod is None:
+            status = HookStatus(
+                hook_name="httpx",
+                library="httpx",
+                detected_version=ver,
+                state=HOOK_STATE_FAILED,
+                reason="httpx module missing from sys.modules after import",
+            )
+            log_telemetry_warning(f"HTTPX hook installation failed: {status.reason}")
+        else:
+            status = _apply_httpx_patch(mod, ver)
+
+        if in_install_call and threading.current_thread() is install_thread:
+            sync_result.append(status)
+        elif status.state == HOOK_STATE_FAILED:
+            report_late_hook_failure(target_worker, status)
+
+    when_imported("httpx", _on_httpx_imported)
+    in_install_call = False
+
+    if sync_result:
+        return sync_result[0]
+
+    return HookStatus(
+        hook_name="httpx",
+        library="httpx",
+        detected_version=detected_ver,
+        state=HOOK_STATE_ACTIVE,
+        reason=ARMED_HOOK_REASON,
+    )
 
 
 def install_httpx_hook_bool(worker: Any = None) -> bool:
@@ -854,7 +953,7 @@ def install_httpx_hook_bool(worker: Any = None) -> bool:
 
 def uninstall_httpx_hook() -> None:
     """Restore original Client.send and AsyncClient.send methods and clear in-flight table."""
-    global _IS_PATCHED, _ACTIVE_WORKER
+    global _IS_PATCHED, _ARMED, _ACTIVE_WORKER, _DETECTED_VERSION
 
     with _PATCH_LOCK:
         while _ORIGINAL_SENDS:
@@ -865,7 +964,9 @@ def uninstall_httpx_hook() -> None:
             except Exception:
                 pass
         _IS_PATCHED = False
+        _ARMED = False
         _ACTIVE_WORKER = None
+        _DETECTED_VERSION = None
 
     with _INFLIGHT_LOCK:
         _INFLIGHT_REQUESTS.clear()

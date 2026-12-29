@@ -13,6 +13,7 @@ import functools
 import hashlib
 import json
 import re
+import sys
 import threading
 import time
 from typing import Any, Iterator
@@ -26,16 +27,19 @@ from agent_guardian.bootstrap.context import (
 )
 from agent_guardian.bootstrap.directive_client import GuardianToolRejected
 from agent_guardian.bootstrap.hook_report import (
+    ARMED_HOOK_REASON,
     HOOK_STATE_ACTIVE,
     HOOK_STATE_FAILED,
     HOOK_STATE_SKIPPED,
     HOOK_STATE_UNSUPPORTED,
     LANGGRAPH_HOOK_NAME,
     HookStatus,
+    check_module_available,
     detect_package_version,
-    is_missing_module_error,
+    report_late_hook_failure,
 )
 from agent_guardian.bootstrap.hooks.langchain_callbacks import install_langchain_hook
+from agent_guardian.bootstrap.lazy_import import when_imported
 from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
 
 
@@ -47,6 +51,9 @@ _VERSION_COMPONENT_RE = re.compile(r"^(\d+)")
 
 _PATCH_LOCK = threading.Lock()
 _IS_PATCHED = False
+_ARMED = False
+_WATCH_REGISTERED: set[str] = set()
+_DETECTED_VERSION: str | None = None
 _ACTIVE_WORKER: Any = None
 _PATCHED_PREGEL_CLS: Any = None
 _PATCHED_RUNNER_MOD: Any = None
@@ -354,71 +361,14 @@ def _emit_node_transition(
     )
 
 
-def install_langgraph_adapter(
-    worker: Any = None,
-    *,
-    langchain_status: HookStatus | None = None,
-) -> HookStatus:
-    """Idempotently install the pinned LangGraph v1.x Pregel node-transition adapter (REQ-3.1, REQ-3.5, I-03)."""
-    global _IS_PATCHED, _ACTIVE_WORKER, _PATCHED_PREGEL_CLS, _PATCHED_RUNNER_MOD, _PATCHED_RETRY_MOD
+def _apply_langgraph_patch(detected_ver: str | None) -> HookStatus:
+    """Patch LangGraph Pregel.stream/astream and _runner/_retry task runners after import."""
+    global _IS_PATCHED, _PATCHED_PREGEL_CLS, _PATCHED_RUNNER_MOD, _PATCHED_RETRY_MOD
     global _ORIGINAL_STREAM, _ORIGINAL_ASTREAM
     global _ORIGINAL_RUNNER_SYNC, _ORIGINAL_RUNNER_ASYNC
     global _ORIGINAL_RETRY_SYNC, _ORIGINAL_RETRY_ASYNC
 
-    try:
-        import langgraph
-    except ModuleNotFoundError as exc:
-        if is_missing_module_error(exc, "langgraph"):
-            return HookStatus(
-                hook_name=LANGGRAPH_HOOK_NAME,
-                library="langgraph",
-                detected_version=None,
-                state=HOOK_STATE_SKIPPED,
-                reason="langgraph not installed",
-            )
-        log_telemetry_warning("langgraph import failed; marking LangGraph adapter FAILED", exc)
-        return HookStatus(
-            hook_name=LANGGRAPH_HOOK_NAME,
-            library="langgraph",
-            detected_version=detect_package_version("langgraph"),
-            state=HOOK_STATE_FAILED,
-            reason=f"{type(exc).__name__}: {exc}",
-        )
-    except Exception as exc:
-        log_telemetry_warning("langgraph import failed; marking LangGraph adapter FAILED", exc)
-        return HookStatus(
-            hook_name=LANGGRAPH_HOOK_NAME,
-            library="langgraph",
-            detected_version=detect_package_version("langgraph"),
-            state=HOOK_STATE_FAILED,
-            reason=f"{type(exc).__name__}: {exc}",
-        )
-
-    detected_ver = detect_package_version("langgraph", langgraph)
-    if not is_supported_langgraph_version(detected_ver):
-        reason = f"langgraph {detected_ver or 'unknown'} outside supported range {SUPPORTED_LANGGRAPH}"
-        # REQ-3.5: explicitly state supported version range and warn on stderr when unsupported.
-        log_telemetry_warning(
-            f"Unsupported langgraph version {detected_ver!r}; supported version is {SUPPORTED_LANGGRAPH} (REQ-3.5)"
-        )
-        return HookStatus(
-            hook_name=LANGGRAPH_HOOK_NAME,
-            library="langgraph",
-            detected_version=detected_ver,
-            state=HOOK_STATE_UNSUPPORTED,
-            reason=reason,
-        )
-
-    lc_status = langchain_status if langchain_status is not None else install_langchain_hook(worker)
-    if lc_status.state != HOOK_STATE_ACTIVE:
-        return HookStatus(
-            hook_name=LANGGRAPH_HOOK_NAME,
-            library="langgraph",
-            detected_version=detected_ver,
-            state=HOOK_STATE_FAILED,
-            reason=f"BaseTool boundary hook unavailable ({lc_status.reason or lc_status.state})",
-        )
-
+    resolved_ver = detected_ver or detect_package_version("langgraph", sys.modules.get("langgraph"))
     try:
         from langgraph.pregel import _retry, _runner
         from langgraph.pregel.main import Pregel
@@ -427,14 +377,13 @@ def install_langgraph_adapter(
         return HookStatus(
             hook_name=LANGGRAPH_HOOK_NAME,
             library="langgraph",
-            detected_version=detected_ver,
+            detected_version=resolved_ver,
             state=HOOK_STATE_FAILED,
             reason=f"{type(exc).__name__}: {exc}",
         )
 
     try:
         with _PATCH_LOCK:
-            _ACTIVE_WORKER = worker
             if (
                 not hasattr(Pregel, "stream")
                 or not hasattr(Pregel, "astream")
@@ -446,7 +395,7 @@ def install_langgraph_adapter(
                 return HookStatus(
                     hook_name=LANGGRAPH_HOOK_NAME,
                     library="langgraph",
-                    detected_version=detected_ver,
+                    detected_version=resolved_ver,
                     state=HOOK_STATE_FAILED,
                     reason=reason,
                 )
@@ -455,7 +404,7 @@ def install_langgraph_adapter(
                 return HookStatus(
                     hook_name=LANGGRAPH_HOOK_NAME,
                     library="langgraph",
-                    detected_version=detected_ver,
+                    detected_version=resolved_ver,
                     state=HOOK_STATE_ACTIVE,
                     reason=None,
                 )
@@ -799,7 +748,7 @@ def install_langgraph_adapter(
             return HookStatus(
                 hook_name=LANGGRAPH_HOOK_NAME,
                 library="langgraph",
-                detected_version=detected_ver,
+                detected_version=resolved_ver,
                 state=HOOK_STATE_ACTIVE,
                 reason=None,
             )
@@ -808,10 +757,121 @@ def install_langgraph_adapter(
         return HookStatus(
             hook_name=LANGGRAPH_HOOK_NAME,
             library="langgraph",
-            detected_version=detected_ver,
+            detected_version=resolved_ver,
             state=HOOK_STATE_FAILED,
             reason=f"{type(exc).__name__}: {exc}",
         )
+
+
+def install_langgraph_adapter(
+    worker: Any = None,
+    *,
+    langchain_status: HookStatus | None = None,
+) -> HookStatus:
+    """Idempotently arm or install the pinned LangGraph v1.x Pregel node-transition adapter (REQ-3.1, REQ-3.5, I-03)."""
+    global _ARMED, _ACTIVE_WORKER, _DETECTED_VERSION
+
+    avail = check_module_available("langgraph")
+    if not avail.installed:
+        return HookStatus(
+            hook_name=LANGGRAPH_HOOK_NAME,
+            library="langgraph",
+            detected_version=None,
+            state=HOOK_STATE_SKIPPED,
+            reason="langgraph not installed",
+        )
+    if avail.error is not None:
+        log_telemetry_warning("langgraph import failed; marking LangGraph adapter FAILED", avail.error)
+        return HookStatus(
+            hook_name=LANGGRAPH_HOOK_NAME,
+            library="langgraph",
+            detected_version=detect_package_version("langgraph"),
+            state=HOOK_STATE_FAILED,
+            reason=f"{type(avail.error).__name__}: {avail.error}",
+        )
+
+    loaded_lg = sys.modules.get("langgraph")
+    detected_ver = detect_package_version("langgraph", loaded_lg)
+    if not is_supported_langgraph_version(detected_ver):
+        reason = f"langgraph {detected_ver or 'unknown'} outside supported range {SUPPORTED_LANGGRAPH}"
+        # REQ-3.5: explicitly state supported version range and warn on stderr when unsupported.
+        log_telemetry_warning(
+            f"Unsupported langgraph version {detected_ver!r}; supported version is {SUPPORTED_LANGGRAPH} (REQ-3.5)"
+        )
+        return HookStatus(
+            hook_name=LANGGRAPH_HOOK_NAME,
+            library="langgraph",
+            detected_version=detected_ver,
+            state=HOOK_STATE_UNSUPPORTED,
+            reason=reason,
+        )
+
+    lc_status = langchain_status if langchain_status is not None else install_langchain_hook(worker)
+    if lc_status.state != HOOK_STATE_ACTIVE:
+        return HookStatus(
+            hook_name=LANGGRAPH_HOOK_NAME,
+            library="langgraph",
+            detected_version=detected_ver,
+            state=HOOK_STATE_FAILED,
+            reason=f"BaseTool boundary hook unavailable ({lc_status.reason or lc_status.state})",
+        )
+
+    # langgraph can be a namespace package without a loader, so watch the exact Pregel submodule we patch.
+    is_pkg = bool(
+        (avail.spec is not None and getattr(avail.spec, "submodule_search_locations", None))
+        or (loaded_lg is not None and hasattr(loaded_lg, "__path__"))
+    )
+    watch_target = "langgraph.pregel.main" if is_pkg else "langgraph"
+
+    with _PATCH_LOCK:
+        _ACTIVE_WORKER = worker
+        _ARMED = True
+        _DETECTED_VERSION = detected_ver
+        already_loaded = sys.modules.get(watch_target) is not None
+        need_register = already_loaded or (watch_target not in _WATCH_REGISTERED)
+        if not already_loaded and need_register:
+            _WATCH_REGISTERED.add(watch_target)
+
+    if not need_register:
+        return HookStatus(
+            hook_name=LANGGRAPH_HOOK_NAME,
+            library="langgraph",
+            detected_version=detected_ver,
+            state=HOOK_STATE_ACTIVE,
+            reason=ARMED_HOOK_REASON,
+        )
+
+    sync_result: list[HookStatus] = []
+    in_install_call = True
+    install_thread = threading.current_thread()
+
+    def _on_langgraph_imported() -> None:
+        with _PATCH_LOCK:
+            _WATCH_REGISTERED.discard(watch_target)
+            if not _ARMED:
+                return
+            target_worker = _ACTIVE_WORKER
+            ver = _DETECTED_VERSION
+
+        status = _apply_langgraph_patch(ver)
+        if in_install_call and threading.current_thread() is install_thread:
+            sync_result.append(status)
+        elif status.state == HOOK_STATE_FAILED:
+            report_late_hook_failure(target_worker, status)
+
+    when_imported(watch_target, _on_langgraph_imported)
+    in_install_call = False
+
+    if sync_result:
+        return sync_result[0]
+
+    return HookStatus(
+        hook_name=LANGGRAPH_HOOK_NAME,
+        library="langgraph",
+        detected_version=detected_ver,
+        state=HOOK_STATE_ACTIVE,
+        reason=ARMED_HOOK_REASON,
+    )
 
 
 def install_langgraph_adapter_bool(
@@ -825,7 +885,8 @@ def install_langgraph_adapter_bool(
 
 def uninstall_langgraph_adapter() -> None:
     """Restore original LangGraph Pregel.stream/astream and _runner/_retry task runners."""
-    global _IS_PATCHED, _ACTIVE_WORKER, _PATCHED_PREGEL_CLS, _PATCHED_RUNNER_MOD, _PATCHED_RETRY_MOD
+    global _IS_PATCHED, _ARMED, _ACTIVE_WORKER, _DETECTED_VERSION
+    global _PATCHED_PREGEL_CLS, _PATCHED_RUNNER_MOD, _PATCHED_RETRY_MOD
     global _ORIGINAL_STREAM, _ORIGINAL_ASTREAM
     global _ORIGINAL_RUNNER_SYNC, _ORIGINAL_RUNNER_ASYNC
     global _ORIGINAL_RETRY_SYNC, _ORIGINAL_RETRY_ASYNC
@@ -851,7 +912,9 @@ def uninstall_langgraph_adapter() -> None:
             except Exception:
                 pass
         _IS_PATCHED = False
+        _ARMED = False
         _ACTIVE_WORKER = None
+        _DETECTED_VERSION = None
         _PATCHED_PREGEL_CLS = None
         _PATCHED_RUNNER_MOD = None
         _PATCHED_RETRY_MOD = None

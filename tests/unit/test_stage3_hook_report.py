@@ -267,9 +267,22 @@ def test_forced_httpx_hook_failure_reports_and_stores_reduced_coverage(tmp_path:
     db_file = tmp_path / "stage3_reduced.db"
     broken_httpx_dir = tmp_path / "broken_httpx_pkg"
     broken_httpx_dir.mkdir(parents=True, exist_ok=True)
-    # Shadow httpx with a broken module so install_httpx_hook fails during child bootstrap
+    # INTEGRATION(M1 -> M1): with lazy hook attachment, import a broken httpx module
+    # during startup sitecustomize chaining so patching fails before the initial report.
     (broken_httpx_dir / "httpx.py").write_text(
-        "raise RuntimeError('forced httpx hook failure for Stage 3 test')\n",
+        "class _FailPatchMeta(type):\n"
+        "    def __setattr__(cls, name, value):\n"
+        "        raise RuntimeError('forced httpx hook failure for Stage 3 test')\n"
+        "class Client(metaclass=_FailPatchMeta):\n"
+        "    def send(self, *args, **kwargs):\n"
+        "        pass\n"
+        "class AsyncClient:\n"
+        "    async def send(self, *args, **kwargs):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    (broken_httpx_dir / "sitecustomize.py").write_text(
+        "import httpx\n",
         encoding="utf-8",
     )
 
