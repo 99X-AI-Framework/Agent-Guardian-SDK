@@ -7,6 +7,7 @@ import json
 import queue
 import sys
 import threading
+import time
 from typing import Any, Callable
 
 from agent_guardian.contract import validate_worker_message
@@ -23,6 +24,29 @@ class Processor:
         self._windows: dict[str, deque] = {}
         self._stats = {"processed": 0, "rejected_invalid": 0, "errors": 0}
         self._stats_lock = threading.Lock()
+        # INTEGRATION (M4): in-memory worker heartbeat clock and health snapshots (REQ-5.12, REQ-4.3).
+        # TODO (M2 migration): persist health snapshots to SQLite once M2 approves schema migration.
+        self._last_heartbeat_monotonic: dict[str, float] = {}
+        self._health_snapshots: dict[str, dict[str, Any]] = {}
+        self._health_lock = threading.Lock()
+
+    def last_heartbeat_monotonic(self, run_id: str) -> float | None:
+        """Return the latest monotonic heartbeat timestamp observed for run_id."""
+        with self._health_lock:
+            return self._last_heartbeat_monotonic.get(run_id)
+
+    def record_health_snapshot(self, snapshot: dict[str, Any]) -> None:
+        """Store the latest OS health snapshot in Supervisor memory."""
+        run_id = snapshot.get("run_id")
+        if isinstance(run_id, str) and run_id:
+            with self._health_lock:
+                self._health_snapshots[run_id] = dict(snapshot)
+
+    def health_snapshot(self, run_id: str) -> dict[str, Any] | None:
+        """Return a copy of the latest OS health snapshot for run_id, if present."""
+        with self._health_lock:
+            snap = self._health_snapshots.get(run_id)
+            return dict(snap) if snap is not None else None
 
     def _increment(self, key: str) -> None:
         with self._stats_lock:
@@ -51,6 +75,10 @@ class Processor:
         # INTEGRATION(M1->M2/M4): route v1.1 BOOTSTRAP_STATUS, NODE_TRANSITION, and TOOL_START to update_run so v1.0 events table remains strictly LLM_CALL/TOOL_EXECUTION (REQ-1.3, REQ-3.1, REQ-3.2, REQ-4.3).
         if event_type in {"RUN_START", "HEARTBEAT", "RUN_END", "BOOTSTRAP_STATUS", "NODE_TRANSITION", "TOOL_START"}:
             self.update_run(self._conn, msg)
+            # INTEGRATION (M4): record monotonic heartbeat time for WorkerHealthMonitor hang checks.
+            if event_type in {"RUN_START", "HEARTBEAT"}:
+                with self._health_lock:
+                    self._last_heartbeat_monotonic[msg["run_id"]] = time.monotonic()
         else:
             event = self.normalize(msg)
             window = self._windows.setdefault(event["run_id"], deque(maxlen=10))
