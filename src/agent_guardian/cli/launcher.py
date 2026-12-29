@@ -221,7 +221,7 @@ def _is_windows_store_stub(resolved_path: str) -> bool:
 
 
 def _resolve_agent_command(command: Sequence[str]) -> list[str]:
-    """REQ-1.1: Pass the agent command unchanged when resolvable on PATH; substitute sys.executable only when missing."""
+    """REQ-1.1: Resolve bare Python names on PATH to their full executable path; leave other commands unchanged."""
     cmd = list(command)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
@@ -238,6 +238,8 @@ def _resolve_agent_command(command: Sequence[str]) -> list[str]:
                 flush=True,
             )
             cmd[0] = sys.executable
+        else:
+            cmd[0] = resolved
     return cmd
 
 

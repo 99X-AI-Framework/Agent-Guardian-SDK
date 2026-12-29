@@ -909,12 +909,37 @@ def test_resolve_agent_command_resolvable_python_passes_unchanged(monkeypatch, c
     monkeypatch.setattr("agent_guardian.cli.launcher.shutil.which", lambda name: f"/fake/venv/bin/{name}")
 
     cmd = _resolve_agent_command(["python", "my_agent.py", "--prompt", "hello world", "--flag='x'"])
-    assert cmd == ["python", "my_agent.py", "--prompt", "hello world", "--flag='x'"]
+    assert cmd == ["/fake/venv/bin/python", "my_agent.py", "--prompt", "hello world", "--flag='x'"]
     assert capsys.readouterr().err == ""
 
     cmd_with_sep = _resolve_agent_command(["--", "python3", "-m", "my_pkg", "--ui"])
-    assert cmd_with_sep == ["python3", "-m", "my_pkg", "--ui"]
+    assert cmd_with_sep == ["/fake/venv/bin/python3", "-m", "my_pkg", "--ui"]
     assert capsys.readouterr().err == ""
+
+
+def test_launcher_starts_venv_python_when_first_on_path(tmp_path: Path, monkeypatch) -> None:
+    """Launching bare 'python' through launch_agent must run the venv Python first on PATH."""
+    import venv
+
+    venv_dir = tmp_path / "demo_venv"
+    venv.create(venv_dir, with_pip=False)
+    venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    assert venv_bin.is_dir()
+
+    monkeypatch.setenv("PATH", f"{venv_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    output_file = tmp_path / "child_prefix.txt"
+    db_file = tmp_path / "venv_launch.db"
+    code = (
+        "import pathlib, sys; "
+        f"pathlib.Path({str(output_file)!r}).write_text(sys.prefix, encoding='utf-8')"
+    )
+
+    rc = launch_agent(["python", "-c", code], db_path=db_file, connect_timeout=3.0)
+    assert rc == 0
+
+    child_prefix = Path(output_file.read_text(encoding="utf-8").strip())
+    assert os.path.samefile(child_prefix, venv_dir)
 
 
 def test_resolve_agent_command_unresolvable_python_substituted_with_notice(monkeypatch, capsys):
