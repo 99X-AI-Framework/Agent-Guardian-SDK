@@ -10,9 +10,6 @@ SRS references:
 - REQ-5.10: Reject invalid/expired directives; ignore already-consumed duplicate message_ids.
 - REQ-10.6: Configurable supervisor_loss_policy (default 'fail-safe').
 - SRS 5.1 / 5.2: Default directive timeout 30s; worker never waits indefinitely.
-
-# TODO(M4): Wire live Supervisor bidirectional directive socket endpoint into M4's tcp_server/main
-# once M4 merges the control-plane directive channel.
 """
 
 from __future__ import annotations
@@ -31,7 +28,7 @@ import struct
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib.parse import urlsplit
 import uuid
 
@@ -283,6 +280,7 @@ def get_active_directive_client(worker: Any) -> DirectiveClient | None:
 
 OP_CLASS_READ_ONLY = "READ_ONLY"
 OP_CLASS_IDEMPOTENT = "IDEMPOTENT"
+OP_CLASS_IDEMPOTENT_MUTATION = "IDEMPOTENT_MUTATION"
 OP_CLASS_NON_IDEMPOTENT = "NON_IDEMPOTENT"
 OP_CLASS_UNKNOWN = "UNKNOWN"
 VALID_OPERATION_CLASSES = frozenset(
@@ -375,9 +373,40 @@ def normalize_operation_class(raw_op_class: Any) -> str:
     if not isinstance(raw_op_class, str) or not raw_op_class.strip():
         return OP_CLASS_UNKNOWN
     candidate = raw_op_class.strip().upper().replace("-", "_")
+    if candidate == OP_CLASS_IDEMPOTENT_MUTATION:
+        return OP_CLASS_IDEMPOTENT
     if candidate in VALID_OPERATION_CLASSES:
         return candidate
     return OP_CLASS_UNKNOWN
+
+
+def parse_gated_tools(raw_value: Any) -> frozenset[str]:
+    """Parse initial gated tool names from GUARDIAN_GATED_TOOLS JSON list or sequence."""
+    if raw_value is None:
+        return frozenset()
+    if isinstance(raw_value, (frozenset, set, list, tuple)):
+        return frozenset(
+            str(item).strip()
+            for item in raw_value
+            if isinstance(item, str) and str(item).strip()
+        )
+    if isinstance(raw_value, str):
+        stripped = raw_value.strip()
+        if not stripped:
+            return frozenset()
+        try:
+            parsed = json.loads(stripped)
+        except Exception as exc:
+            log_telemetry_warning("Invalid GUARDIAN_GATED_TOOLS JSON; defaulting to empty set", exc)
+            return frozenset()
+        if isinstance(parsed, list):
+            return frozenset(
+                str(item).strip()
+                for item in parsed
+                if isinstance(item, str) and str(item).strip()
+            )
+        log_telemetry_warning("GUARDIAN_GATED_TOOLS must decode to a JSON list; defaulting to empty set")
+    return frozenset()
 
 
 @dataclass(frozen=True)
@@ -640,10 +669,7 @@ async def _read_frame_async(reader: asyncio.StreamReader, deadline: float) -> di
 
 
 class DirectiveClient:
-    """Bounded sync & async client for Supervisor version negotiation and directive waits.
-
-    # TODO(M4): Connect to M4's bidirectional Supervisor directive port once merged in supervisor/tcp_server.py.
-    """
+    """Bounded sync & async client for Supervisor version negotiation and directive waits."""
 
     def __init__(
         self,
@@ -657,6 +683,7 @@ class DirectiveClient:
         default_timeout: float | str | None = None,
         max_retries: int = DEFAULT_MAX_RETRIES,
         supervisor_loss_policy: str | None = None,
+        gated_tools: Sequence[str] | frozenset[str] | str | None = None,
         on_version_negotiated: Callable[[str], None] | None = None,
         enabled: bool = True,
     ) -> None:
@@ -685,8 +712,11 @@ class DirectiveClient:
         )
         self._on_version_negotiated = on_version_negotiated
 
+        raw_initial_gated = (
+            gated_tools if gated_tools is not None else os.environ.get("GUARDIAN_GATED_TOOLS")
+        )
         self.negotiated_version: str | None = None
-        self.gated_tools: frozenset[str] = frozenset()
+        self.gated_tools: frozenset[str] = parse_gated_tools(raw_initial_gated)
         self.auth_rejected: bool = False
         self.supervision_lost: bool = False
 
@@ -789,6 +819,7 @@ class DirectiveClient:
                 "type": "HELLO",
                 "run_id": self.run_id,
                 "token": self._token,
+                "pid": os.getpid(),
                 "supported_versions": list(self.supported_versions),
             }
         )

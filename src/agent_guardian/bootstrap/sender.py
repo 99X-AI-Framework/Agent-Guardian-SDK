@@ -6,6 +6,7 @@ import asyncio
 import errno
 import json
 import math
+import os
 import queue
 import select
 import socket
@@ -49,6 +50,18 @@ def parse_connect_timeout(
     return parsed
 
 
+def parse_telemetry_auth(value: Any) -> bool:
+    """Return True when telemetry socket authentication (GUARDIAN_TELEMETRY_AUTH=1) is enabled."""
+    raw = os.environ.get("GUARDIAN_TELEMETRY_AUTH") if value is None else value
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return raw == 1
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
 def encode_frame(message: dict[str, Any]) -> bytes:
     """Encode a worker message dict as a 4-byte big-endian length-prefixed UTF-8 JSON frame."""
     body = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -73,6 +86,9 @@ class Sender:
         auto_start: bool = True,
         *,
         protocol_version: str = "1.0",
+        run_id: str | None = None,
+        token: str | None = None,
+        telemetry_auth: bool | str | None = None,
     ) -> None:
         if isinstance(port, str) and isinstance(host, int):
             self.host = port
@@ -85,6 +101,10 @@ class Sender:
         self.connect_timeout = parse_connect_timeout(connect_timeout)
         self.io_timeout = float(io_timeout)
         self._protocol_version = str(protocol_version)
+        self._run_id = str(run_id) if run_id is not None else str(os.environ.get("GUARDIAN_RUN_ID") or "")
+        # Never expose _token in repr, logs, or error strings (REQ-4.2, REQ-5.4, SRS 5.3).
+        self._token = str(token) if token is not None else str(os.environ.get("GUARDIAN_RUN_TOKEN") or "")
+        self.telemetry_auth = parse_telemetry_auth(telemetry_auth)
 
         self.queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=maxsize)
         self._queue = self.queue
@@ -123,6 +143,17 @@ class Sender:
         """Synchronize Sender protocol version after REQ-5.5 handshake negotiation."""
         with self._lock:
             self._protocol_version = str(version)
+
+    def __repr__(self) -> str:
+        return (
+            f"Sender(host={self.host!r}, port={self.port}, "
+            f"protocol_version={self.protocol_version!r}, telemetry_auth={self.telemetry_auth})"
+        )
+
+    def _should_send_telemetry_auth(self) -> bool:
+        """Send TELEMETRY_AUTH only when enabled and never in frozen protocol v1.0 mode."""
+        with self._lock:
+            return bool(self.telemetry_auth) and self._protocol_version != "1.0"
 
     @property
     def dropped_count(self) -> int:
@@ -236,9 +267,31 @@ class Sender:
 
         return None
 
+    @staticmethod
+    def _is_socket_closed_by_peer(sock: socket.socket) -> bool:
+        """Non-blockingly check whether the peer has closed or reset an idle TCP socket."""
+        try:
+            readable, _, exceptional = select.select([sock], [], [sock], 0.0)
+            if exceptional:
+                return True
+            if not readable:
+                return False
+            sock.setblocking(False)
+            try:
+                data = sock.recv(1, socket.MSG_PEEK)
+                return data == b""
+            except BlockingIOError:
+                return False
+            except OSError:
+                return True
+        except OSError:
+            return True
+
     def _ensure_connected(self) -> socket.socket | None:
         if self._sock is not None:
-            return self._sock
+            if not self._is_socket_closed_by_peer(self._sock):
+                return self._sock
+            self._close_socket()
         if self._deadline_expired():
             return None
         if self._stop_event.is_set() and self._connect_failed:
@@ -247,6 +300,24 @@ class Sender:
         timeout = self._remaining_budget(self.connect_timeout)
         sock = self._connect_with_budget(timeout)
         if sock is not None:
+            if self._should_send_telemetry_auth():
+                try:
+                    auth_frame = encode_frame(
+                        {
+                            "type": "TELEMETRY_AUTH",
+                            "run_id": self._run_id,
+                            "token": self._token,
+                        }
+                    )
+                    sock.settimeout(self._remaining_budget(self.io_timeout))
+                    sock.sendall(auth_frame)
+                except Exception:
+                    self._connect_failed = True
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    return None
             self._sock = sock
             self._connect_failed = False
             return sock
@@ -262,6 +333,7 @@ class Sender:
             self._increment_dropped(1)
             return True
 
+        had_cached_socket = self._sock is not None
         sock = self._ensure_connected()
         if sock is None:
             return False
@@ -271,8 +343,17 @@ class Sender:
             sock.sendall(frame)
             return True
         except Exception:
-            self._connect_failed = True
             self._close_socket()
+            if had_cached_socket and not self._deadline_expired():
+                reconnected = self._ensure_connected()
+                if reconnected is not None:
+                    try:
+                        reconnected.settimeout(self._remaining_budget(self.io_timeout))
+                        reconnected.sendall(frame)
+                        return True
+                    except Exception:
+                        self._close_socket()
+            self._connect_failed = True
             return False
 
     def _drain_without_sending(self) -> None:

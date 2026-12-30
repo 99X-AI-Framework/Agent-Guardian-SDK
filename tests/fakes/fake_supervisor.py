@@ -54,12 +54,47 @@ class _FakeDirectiveTCPHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         server: FakeSupervisor = self.server  # type: ignore[assignment]
         server._register_client_socket(self.connection)
+        is_telemetry_conn = False
         try:
-            # 1. Expect HELLO frame on connection open (REQ-5.4, REQ-5.5)
-            raw_hello = read_message(self.rfile)
-            if raw_hello is None:
+            raw_first = read_message(self.rfile)
+            if raw_first is None:
                 return
-            hello = json.loads(raw_hello.decode("utf-8"))
+            first_msg = json.loads(raw_first.decode("utf-8"))
+
+            # Telemetry stream handling: TELEMETRY_AUTH frame or v1.0 raw event envelope
+            if first_msg.get("type") == "TELEMETRY_AUTH" or (
+                "event_type" in first_msg and "type" not in first_msg
+            ):
+                is_telemetry_conn = True
+                server._register_telemetry_socket(self.connection)
+                conn_frames: list[dict[str, Any]] = [first_msg]
+                server._register_telemetry_connection(conn_frames)
+
+                if first_msg.get("type") == "TELEMETRY_AUTH":
+                    server._record_telemetry_auth(first_msg)
+                    tok = str(first_msg.get("token") or "")
+                    if server.expected_token is not None and not hmac.compare_digest(
+                        tok, server.expected_token
+                    ):
+                        server._increment_rejected_telemetry_auths()
+                        return
+                else:
+                    if server.require_telemetry_auth:
+                        server._increment_rejected_telemetry_auths()
+                        return
+                    server._record_telemetry_message(first_msg)
+
+                while not server._stopped.is_set():
+                    raw_tel = read_message(self.rfile)
+                    if raw_tel is None:
+                        break
+                    tel_msg = json.loads(raw_tel.decode("utf-8"))
+                    server._append_telemetry_connection_frame(conn_frames, tel_msg)
+                    server._record_telemetry_message(tel_msg)
+                return
+
+            # 1. Expect HELLO frame on directive connection open (REQ-5.4, REQ-5.5)
+            hello = first_msg
             server._record_handshake(hello)
 
             if hello.get("type") != "HELLO":
@@ -123,6 +158,8 @@ class _FakeDirectiveTCPHandler(socketserver.StreamRequestHandler):
         except (OSError, ValueError, json.JSONDecodeError):
             pass
         finally:
+            if is_telemetry_conn:
+                server._unregister_telemetry_socket(self.connection)
             server._unregister_client_socket(self.connection)
 
 
@@ -141,21 +178,28 @@ class FakeSupervisor(socketserver.ThreadingTCPServer):
         gated_tools: list[str] | None = None,
         default_delay_sec: float = 0.0,
         handler: DirectiveHandler | None = None,
+        require_telemetry_auth: bool = False,
     ) -> None:
         self.expected_token = expected_token
         self.forced_version = forced_version
         self.gated_tools: list[str] = list(gated_tools or [])
         self.default_delay_sec = float(default_delay_sec)
         self._handler = handler
+        self.require_telemetry_auth = bool(require_telemetry_auth)
 
         self._lock = threading.Lock()
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
         self._queued_replies: deque[tuple[float, Any]] = deque()
         self._client_sockets: set[socket.socket] = set()
+        self._telemetry_sockets: set[socket.socket] = set()
         self.handshakes: list[dict[str, Any]] = []
         self.requests: list[dict[str, Any]] = []
         self.rejected_handshakes = 0
+        self.telemetry_connections: list[list[dict[str, Any]]] = []
+        self.telemetry_auth_frames: list[dict[str, Any]] = []
+        self.telemetry_messages: list[dict[str, Any]] = []
+        self.rejected_telemetry_auths = 0
         super().__init__(("127.0.0.1", port), _FakeDirectiveTCPHandler)
 
     @property
@@ -181,6 +225,53 @@ class FakeSupervisor(socketserver.ThreadingTCPServer):
     def _increment_rejected_handshakes(self) -> None:
         with self._lock:
             self.rejected_handshakes += 1
+
+    def _register_telemetry_socket(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._telemetry_sockets.add(sock)
+
+    def _unregister_telemetry_socket(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._telemetry_sockets.discard(sock)
+
+    def _register_telemetry_connection(self, frames: list[dict[str, Any]]) -> None:
+        with self._lock:
+            self.telemetry_connections.append(frames)
+
+    def _append_telemetry_connection_frame(
+        self,
+        frames: list[dict[str, Any]],
+        msg: dict[str, Any],
+    ) -> None:
+        with self._lock:
+            frames.append(msg)
+
+    def _record_telemetry_auth(self, auth_msg: dict[str, Any]) -> None:
+        with self._lock:
+            self.telemetry_auth_frames.append(auth_msg)
+
+    def _record_telemetry_message(self, msg: dict[str, Any]) -> None:
+        with self._lock:
+            self.telemetry_messages.append(msg)
+
+    def _increment_rejected_telemetry_auths(self) -> None:
+        with self._lock:
+            self.rejected_telemetry_auths += 1
+
+    def kill_telemetry_connections(self) -> None:
+        """Force-close active telemetry client sockets to test Sender reconnect + re-auth."""
+        with self._lock:
+            socks = list(self._telemetry_sockets)
+            self._telemetry_sockets.clear()
+        for sock in socks:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def enqueue_reply(
         self,

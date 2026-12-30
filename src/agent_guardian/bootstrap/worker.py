@@ -60,9 +60,11 @@ class Worker:
         connect_timeout: float | str | None = None,
         protocol_version: str | None = None,
         run_token: str | None = None,
+        telemetry_auth: bool | str | None = None,
         directive_port: int | str | None = None,
         directive_timeout: float | str | None = None,
         supervisor_loss_policy: str | None = None,
+        gated_tools: Sequence[str] | frozenset[str] | str | None = None,
         sender: Sender | None = None,
         directive_client: DirectiveClient | None = None,
     ) -> None:
@@ -92,6 +94,10 @@ class Worker:
             raw_connect_timeout,
             default=DEFAULT_CONNECT_TIMEOUT_SEC,
         )
+        resolved_token = run_token if run_token is not None else os.environ.get("GUARDIAN_RUN_TOKEN")
+        raw_directive_port = (
+            directive_port if directive_port is not None else os.environ.get("GUARDIAN_DIRECTIVE_PORT")
+        )
         self.sender = (
             sender
             if sender is not None
@@ -99,32 +105,34 @@ class Worker:
                 port=self.port,
                 connect_timeout=self.connect_timeout,
                 protocol_version=self.protocol_version,
+                run_id=self.run_id,
+                token=resolved_token,
+                telemetry_auth=telemetry_auth,
             )
         )
         if hasattr(self.sender, "set_protocol_version") and callable(self.sender.set_protocol_version):
             self.sender.set_protocol_version(self.protocol_version)
 
         has_explicit_directive_port = (
-            directive_port is not None and str(directive_port).strip() != ""
+            raw_directive_port is not None and str(raw_directive_port).strip() != ""
         )
-        resolved_dir_port = int(directive_port) if has_explicit_directive_port else self.port
+        resolved_dir_port = int(raw_directive_port) if has_explicit_directive_port else self.port
         self.directive_timeout = parse_directive_timeout(
             directive_timeout,
             default=DEFAULT_DIRECTIVE_TIMEOUT_SEC,
         )
         self.supervisor_loss_policy = normalize_loss_policy(supervisor_loss_policy)
-        # TODO(M4): Enable directive_client on self.port by default once M4's main Supervisor
-        # serves bidirectional HELLO_ACK frames alongside one-way telemetry ingestion.
         self.directive_client = (
             directive_client
             if directive_client is not None
             else DirectiveClient(
                 port=resolved_dir_port,
                 run_id=self.run_id,
-                token=run_token,
+                token=resolved_token,
                 connect_timeout=self.connect_timeout,
                 default_timeout=self.directive_timeout,
                 supervisor_loss_policy=self.supervisor_loss_policy,
+                gated_tools=gated_tools,
                 on_version_negotiated=self.set_protocol_version,
                 enabled=has_explicit_directive_port,
             )

@@ -17,6 +17,9 @@ import time
 from typing import Any, Callable, Sequence
 import uuid
 
+from agent_guardian.bootstrap.directive_client import (
+    LOSS_POLICY_FAIL_SAFE,
+)
 from agent_guardian.bootstrap.hook_report import (
     PROTOCOL_V1_0_UNAVAILABLE_NOTE,
     HookStatus,
@@ -34,8 +37,22 @@ from agent_guardian.cli.compat_checks import (
 )
 
 
-READY_PATTERN = re.compile(r"GUARDIAN_READY\s+port=(\d+)")
+READY_PATTERN = re.compile(r"GUARDIAN_READY\b[^\r\n]*?\bport=(\d+)")
+DEFAULT_DIRECTIVE_TIMEOUT_ENV = "30"
+DEFAULT_HEARTBEAT_INTERVAL_ENV = "5"
 _WINDOWS_CTRL_C_EXIT_CODES = frozenset({0xC000013A, -1073741510})
+
+
+def parse_ready_line(line: str) -> tuple[int, bool] | None:
+    """Parse a Supervisor GUARDIAN_READY line into (port, directives_enabled)."""
+    match = READY_PATTERN.search(line)
+    if match is None:
+        return None
+    port = int(match.group(1))
+    tail_line = line[match.start() :].splitlines()[0]
+    tokens = tail_line.split()
+    directives_enabled = "directives=1" in tokens
+    return port, directives_enabled
 
 
 class _SignalTermination(BaseException):
@@ -104,7 +121,6 @@ def _build_supervisor_env(run_token: str | None = None) -> dict[str, str]:
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else src_dir
     if run_token is not None:
         # REQ-5.4, SRS 5.3: pass per-run token via environment (never printed or placed on public argv).
-        # TODO(M4): M4's bidirectional Supervisor server reads GUARDIAN_RUN_TOKEN to verify HELLO frames.
         env["GUARDIAN_RUN_TOKEN"] = str(run_token)
     return env
 
@@ -118,7 +134,34 @@ def _stderr_for_subprocess() -> Any:
         return None
 
 
-def _spawn_supervisor_default(db_path: Path, run_token: str | None = None) -> subprocess.Popen[str]:
+def _supervisor_supported_options() -> frozenset[str]:
+    """Return CLI option flags supported by supervisor.main.build_parser(), if exposed."""
+    try:
+        from agent_guardian.supervisor import main as supervisor_main
+
+        build_parser_fn = getattr(supervisor_main, "build_parser", None)
+        if not callable(build_parser_fn):
+            return frozenset()
+        parser = build_parser_fn()
+        option_map = getattr(parser, "_option_string_actions", None)
+        if isinstance(option_map, dict):
+            return frozenset(str(k) for k in option_map.keys())
+        opts: set[str] = set()
+        for action in getattr(parser, "_actions", ()) or ():
+            for opt in getattr(action, "option_strings", ()) or ():
+                opts.add(str(opt))
+        return frozenset(opts)
+    except Exception:
+        return frozenset()
+
+
+def _build_supervisor_command(
+    db_path: Path,
+    *,
+    run_id: str | None = None,
+    require_auth: bool = False,
+) -> list[str]:
+    """Build the Supervisor subprocess command, adding --run-id/--require-auth only if supported."""
     cmd = [
         sys.executable,
         "-m",
@@ -128,6 +171,25 @@ def _spawn_supervisor_default(db_path: Path, run_token: str | None = None) -> su
         "--db",
         str(db_path),
     ]
+    supported = _supervisor_supported_options()
+    if run_id is not None and "--run-id" in supported:
+        cmd.extend(["--run-id", str(run_id)])
+    if require_auth and "--require-auth" in supported:
+        cmd.append("--require-auth")
+    return cmd
+
+
+def _spawn_supervisor_default(
+    db_path: Path,
+    run_token: str | None = None,
+    *,
+    run_id: str | None = None,
+) -> subprocess.Popen[str]:
+    cmd = _build_supervisor_command(
+        db_path,
+        run_id=run_id,
+        require_auth=(run_token is not None),
+    )
     return subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -138,14 +200,14 @@ def _spawn_supervisor_default(db_path: Path, run_token: str | None = None) -> su
     )
 
 
-def _wait_for_supervisor_port(
+def _wait_for_supervisor_ready(
     proc: subprocess.Popen[str], timeout: float
-) -> tuple[int | None, str | None]:
-    """Wait up to timeout seconds for Supervisor stdout to emit 'GUARDIAN_READY port=<port>'.
+) -> tuple[int | None, bool, str | None]:
+    """Wait up to timeout seconds for Supervisor stdout to emit 'GUARDIAN_READY port=<port> [directives=1]'.
 
-    Returns (port, None) on success, or (None, cause) explaining timeout vs. early exit.
+    Returns (port, directives_enabled, None) on success, or (None, False, cause) on timeout/early exit.
     """
-    port_holder: list[int] = []
+    ready_holder: list[tuple[int, bool]] = []
     done_event = threading.Event()
 
     def _reader() -> None:
@@ -153,9 +215,9 @@ def _wait_for_supervisor_port(
             if proc.stdout is None:
                 return
             for line in proc.stdout:
-                match = READY_PATTERN.search(line)
-                if match:
-                    port_holder.append(int(match.group(1)))
+                parsed = parse_ready_line(line)
+                if parsed is not None:
+                    ready_holder.append(parsed)
                     break
         except Exception:
             pass
@@ -165,10 +227,11 @@ def _wait_for_supervisor_port(
     reader_thread = threading.Thread(target=_reader, name="guardian-ready-reader", daemon=True)
     reader_thread.start()
     finished = done_event.wait(timeout=max(0.05, float(timeout)))
-    if port_holder:
-        return port_holder[0], None
+    if ready_holder:
+        port, directives_enabled = ready_holder[0]
+        return port, directives_enabled, None
     if not finished:
-        return None, "timed out waiting for GUARDIAN_READY"
+        return None, False, "timed out waiting for GUARDIAN_READY"
     exit_code = proc.poll()
     if exit_code is None:
         try:
@@ -176,8 +239,16 @@ def _wait_for_supervisor_port(
         except subprocess.TimeoutExpired:
             exit_code = None
     if exit_code is not None:
-        return None, f"Supervisor exited early with exit code {exit_code}"
-    return None, "Supervisor closed stdout before emitting GUARDIAN_READY"
+        return None, False, f"Supervisor exited early with exit code {exit_code}"
+    return None, False, "Supervisor closed stdout before emitting GUARDIAN_READY"
+
+
+def _wait_for_supervisor_port(
+    proc: subprocess.Popen[str], timeout: float
+) -> tuple[int | None, str | None]:
+    """Wait up to timeout seconds for Supervisor stdout to emit 'GUARDIAN_READY port=<port>'."""
+    port, _directives_enabled, cause = _wait_for_supervisor_ready(proc, timeout)
+    return port, cause
 
 
 def _cleanup_supervisor(proc: subprocess.Popen[str] | None, graceful_timeout: float = 5.0) -> None:
@@ -417,6 +488,12 @@ def build_agent_env(
     max_output_chars: int | None = None,
     protocol_version: str | None = None,
     run_token: str | None = None,
+    *,
+    directives_enabled: bool = False,
+    directive_timeout: float | int | None = None,
+    supervisor_loss_policy: str | None = None,
+    heartbeat_interval: float | int | None = None,
+    gated_tools: Sequence[str] | None = None,
 ) -> dict[str, str]:
     """Prepare the child agent environment with PYTHONPATH injection and GUARDIAN_* variables."""
     env = dict(base_env if base_env is not None else os.environ)
@@ -425,6 +502,11 @@ def build_agent_env(
         env.pop("GUARDIAN_RUN_ID", None)
         env.pop("GUARDIAN_RUN_TOKEN", None)
         env.pop("GUARDIAN_DIRECTIVE_PORT", None)
+        env.pop("GUARDIAN_TELEMETRY_AUTH", None)
+        env.pop("GUARDIAN_DIRECTIVE_TIMEOUT_SEC", None)
+        env.pop("GUARDIAN_SUPERVISOR_LOSS_POLICY", None)
+        env.pop("GUARDIAN_HEARTBEAT_INTERVAL_SEC", None)
+        env.pop("GUARDIAN_GATED_TOOLS", None)
         env.pop("GUARDIAN_CONNECT_TIMEOUT_SEC", None)
         env.pop("GUARDIAN_MAX_OUTPUT_CHARS", None)
         env.pop("GUARDIAN_PROTOCOL_VERSION", None)
@@ -458,6 +540,33 @@ def build_agent_env(
         env["GUARDIAN_PROTOCOL_VERSION"] = "1.1"
     if db_path is not None:
         env["GUARDIAN_DB_PATH"] = str(db_path)
+
+    if directives_enabled:
+        env["GUARDIAN_DIRECTIVE_PORT"] = str(port)
+        env["GUARDIAN_TELEMETRY_AUTH"] = "1"
+        if directive_timeout is not None:
+            env["GUARDIAN_DIRECTIVE_TIMEOUT_SEC"] = str(directive_timeout)
+        elif not env.get("GUARDIAN_DIRECTIVE_TIMEOUT_SEC"):
+            env["GUARDIAN_DIRECTIVE_TIMEOUT_SEC"] = DEFAULT_DIRECTIVE_TIMEOUT_ENV
+        if supervisor_loss_policy is not None:
+            env["GUARDIAN_SUPERVISOR_LOSS_POLICY"] = str(supervisor_loss_policy)
+        elif not env.get("GUARDIAN_SUPERVISOR_LOSS_POLICY"):
+            env["GUARDIAN_SUPERVISOR_LOSS_POLICY"] = LOSS_POLICY_FAIL_SAFE
+        if heartbeat_interval is not None:
+            env["GUARDIAN_HEARTBEAT_INTERVAL_SEC"] = str(heartbeat_interval)
+        elif not env.get("GUARDIAN_HEARTBEAT_INTERVAL_SEC"):
+            env["GUARDIAN_HEARTBEAT_INTERVAL_SEC"] = DEFAULT_HEARTBEAT_INTERVAL_ENV
+        if gated_tools is not None:
+            env["GUARDIAN_GATED_TOOLS"] = json.dumps([str(t) for t in gated_tools])
+        elif not env.get("GUARDIAN_GATED_TOOLS"):
+            env["GUARDIAN_GATED_TOOLS"] = "[]"
+    else:
+        env.pop("GUARDIAN_DIRECTIVE_PORT", None)
+        env.pop("GUARDIAN_TELEMETRY_AUTH", None)
+        env.pop("GUARDIAN_DIRECTIVE_TIMEOUT_SEC", None)
+        env.pop("GUARDIAN_SUPERVISOR_LOSS_POLICY", None)
+        env.pop("GUARDIAN_GATED_TOOLS", None)
+
     return env
 
 
@@ -469,6 +578,11 @@ def launch_agent(
     max_output_chars: int | None = None,
     terminate_timeout: float = 5.0,
     run_id: str | None = None,
+    run_token: str | None = None,
+    directive_timeout: float | int | None = None,
+    supervisor_loss_policy: str | None = None,
+    heartbeat_interval: float | int | None = None,
+    gated_tools: Sequence[str] | None = None,
     supervisor_spawner: Callable[[Path], subprocess.Popen[str]] | None = None,
 ) -> int:
     """Spawn Supervisor, perform readiness handshake (failing open on timeout), and execute the agent."""
@@ -476,7 +590,7 @@ def launch_agent(
     compat = inspect_command_compatibility(resolved_cmd, os.environ)
     resolved_db = resolve_db_path(db_path)
     resolved_run_id = run_id or os.environ.get("GUARDIAN_RUN_ID") or f"run-{uuid.uuid4().hex[:8]}"
-    run_token = generate_run_token()
+    resolved_token = run_token if run_token is not None else generate_run_token()
 
     spawner = supervisor_spawner
     supervisor_proc: subprocess.Popen[str] | None = None
@@ -487,6 +601,7 @@ def launch_agent(
     warned_lock = threading.Lock()
     interrupted = False
     port: int | None = None
+    directives_enabled = False
     failure_cause: str | None = None
 
     previous_sigterm: Any = None
@@ -517,10 +632,17 @@ def launch_agent(
         else:
             try:
                 if spawner is None:
-                    supervisor_proc = _spawn_supervisor_default(resolved_db, run_token=run_token)
+                    supervisor_proc = _spawn_supervisor_default(
+                        resolved_db,
+                        run_token=resolved_token,
+                        run_id=resolved_run_id,
+                    )
                 else:
                     supervisor_proc = spawner(resolved_db)
-                port, failure_cause = _wait_for_supervisor_port(supervisor_proc, timeout=connect_timeout)
+                port, directives_enabled, failure_cause = _wait_for_supervisor_ready(
+                    supervisor_proc,
+                    timeout=connect_timeout,
+                )
                 if supervisor_proc.stdout is not None:
                     try:
                         supervisor_proc.stdout.close()
@@ -529,6 +651,7 @@ def launch_agent(
             except Exception as exc:
                 failure_cause = f"failed to spawn Supervisor ({type(exc).__name__}: {exc})"
                 port = None
+                directives_enabled = False
 
             if port is None:
                 cause_text = failure_cause or "unknown readiness failure"
@@ -548,7 +671,12 @@ def launch_agent(
                     db_path=resolved_db,
                     connect_timeout=connect_timeout,
                     max_output_chars=max_output_chars,
-                    run_token=run_token,
+                    run_token=resolved_token,
+                    directives_enabled=directives_enabled,
+                    directive_timeout=directive_timeout,
+                    supervisor_loss_policy=supervisor_loss_policy,
+                    heartbeat_interval=heartbeat_interval,
+                    gated_tools=gated_tools,
                 )
                 active_protocol_version = agent_env.get("GUARDIAN_PROTOCOL_VERSION", "1.1")
 

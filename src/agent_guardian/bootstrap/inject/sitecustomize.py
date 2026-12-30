@@ -136,9 +136,11 @@ def _bootstrap() -> None:
         run_id = os.environ.pop("GUARDIAN_RUN_ID", None)
         run_token = os.environ.pop("GUARDIAN_RUN_TOKEN", None)
         directive_port_raw = os.environ.pop("GUARDIAN_DIRECTIVE_PORT", None)
+        telemetry_auth_raw = os.environ.pop("GUARDIAN_TELEMETRY_AUTH", None)
         directive_timeout_raw = os.environ.pop("GUARDIAN_DIRECTIVE_TIMEOUT_SEC", None)
         loss_policy_raw = os.environ.pop("GUARDIAN_SUPERVISOR_LOSS_POLICY", None)
         hb_interval_raw = os.environ.pop("GUARDIAN_HEARTBEAT_INTERVAL_SEC", None)
+        gated_tools_raw = os.environ.pop("GUARDIAN_GATED_TOOLS", None)
         connect_timeout_raw = os.environ.pop("GUARDIAN_CONNECT_TIMEOUT_SEC", None)
         max_output_chars_raw = os.environ.pop("GUARDIAN_MAX_OUTPUT_CHARS", None)
         protocol_version_raw = os.environ.pop("GUARDIAN_PROTOCOL_VERSION", None)
@@ -193,9 +195,11 @@ def _bootstrap() -> None:
             connect_timeout=connect_timeout,
             protocol_version=protocol_version_raw,
             run_token=run_token,
+            telemetry_auth=telemetry_auth_raw,
             directive_port=directive_port_raw,
             directive_timeout=directive_timeout_raw,
             supervisor_loss_policy=loss_policy_raw,
+            gated_tools=gated_tools_raw,
         )
         worker.start()
         _install_exit_status_hooks(worker)
