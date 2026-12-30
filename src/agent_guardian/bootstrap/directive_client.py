@@ -45,11 +45,13 @@ from agent_guardian.contract import SUPPORTED_PROTOCOL_VERSIONS
 DEFAULT_DIRECTIVE_TIMEOUT_SEC = 30.0  # SRS 5.1: directive timeout defaults to 30 seconds
 MIN_APPROVAL_TIMEOUT_SEC = 1.0
 MAX_APPROVAL_TIMEOUT_SEC = 3600.0
+MAX_LLM_GATE_TIMEOUT_SEC = 2.0
 DEFAULT_MAX_RETRIES = 1
 MAX_CONSUMED_IDS = 4096
 DEFAULT_MAX_DIRECTIVE_REISSUES = 3  # Local safety ceiling against directive retry loops (REQ-2.4)
 MAX_RETRY_DELAY_SEC = 30.0  # Bounded sleep cap for RETRY{delay_ms} (SRS 5.2, Global Rule 5)
 MAX_STEER_MESSAGE_CHARS = 4096
+STEER_MESSAGE_PREFIX = "[Agent Guardian] "
 
 _RECOVERABLE_HTTP_STATUSES = frozenset({429, 503})
 _RECOVERABLE_TIMEOUT_CLASSES = frozenset(
@@ -101,6 +103,28 @@ class GuardianToolRejected(Exception):
         detail = f" ({reason})" if reason else ""
         super().__init__(
             f"Execution of gated tool '{self.tool_name}' blocked by Agent Guardian [{self.action}]{detail}"
+        )
+
+
+class GuardianRunAborted(Exception):
+    """Raised when the Supervisor aborts or terminates an LLM call at the pre-call llm_gate."""
+
+    def __init__(
+        self,
+        *,
+        action: str = "ABORT",
+        reason: str | None = None,
+        correlation_id: str | None = None,
+        model: str | None = None,
+    ) -> None:
+        self.action = str(action)
+        self.reason = reason
+        self.correlation_id = correlation_id
+        self.model = model
+        detail = f" ({reason})" if reason else ""
+        target = f" for model '{self.model}'" if self.model else ""
+        super().__init__(
+            f"LLM call{target} aborted by Agent Guardian [{self.action}]{detail}"
         )
 
 
@@ -252,7 +276,11 @@ def validate_same_provider_fallback(
     return target_model, None
 
 
-def extract_steer_message(parameters: dict[str, Any] | None) -> tuple[dict[str, str] | None, str | None]:
+def extract_steer_message(
+    parameters: dict[str, Any] | None,
+    *,
+    prefix: str = "",
+) -> tuple[dict[str, str] | None, str | None]:
     """Extract bounded advisory steering message dict {'role': ..., 'content': ...} (REQ-7.4, SRS 5.2).
 
     Note (SRS 5.2): Prompt steering is advisory and does not guarantee model obedience.
@@ -266,7 +294,11 @@ def extract_steer_message(parameters: dict[str, Any] | None) -> tuple[dict[str, 
     role = str(raw_role).strip().lower() if isinstance(raw_role, str) else "system"
     if role not in _VALID_STEER_ROLES:
         role = "system"
-    return {"role": role, "content": raw_msg[:MAX_STEER_MESSAGE_CHARS]}, None
+    if prefix and not raw_msg.startswith(prefix):
+        content = f"{prefix}{raw_msg}"[:MAX_STEER_MESSAGE_CHARS]
+    else:
+        content = raw_msg[:MAX_STEER_MESSAGE_CHARS]
+    return {"role": role, "content": content}, None
 
 
 def get_active_directive_client(worker: Any) -> DirectiveClient | None:
@@ -387,6 +419,11 @@ def parse_tool_classes(raw_value: Any) -> dict[str, str] | None:
             continue
         validated[raw_name.strip()] = candidate
     return validated
+
+
+def parse_check_llm_calls(value: Any, default: bool = False) -> bool:
+    """Validate optional HELLO_ACK check_llm_calls boolean, defaulting to False."""
+    return value if isinstance(value, bool) else default
 
 
 def normalize_loss_policy(raw_policy: str | None) -> str:
@@ -753,6 +790,7 @@ class DirectiveClient:
         self.gated_tools: frozenset[str] = parse_gated_tools(raw_initial_gated)
         self.tool_classes: dict[str, str] | None = None
         self.approval_timeout_sec: float = self.default_timeout
+        self.check_llm_calls: bool = False
         self.auth_rejected: bool = False
         self.supervision_lost: bool = False
 
@@ -793,6 +831,11 @@ class DirectiveClient:
         """Return validated approval timeout for tool_gate requests (defaults to default_timeout)."""
         with self._state_lock:
             return self.approval_timeout_sec
+
+    def should_check_llm_calls(self) -> bool:
+        """Return True when the Supervisor enabled pre-call llm_gate checks in HELLO_ACK."""
+        with self._state_lock:
+            return self.check_llm_calls
 
     def _maybe_update_gated_tools(self, raw_frame: dict[str, Any]) -> None:
         """Update gated_tools if a Supervisor frame dynamically supplies a fresh list."""
@@ -902,6 +945,7 @@ class DirectiveClient:
             reply.get("approval_timeout_sec"),
             default=self.default_timeout,
         )
+        parsed_check_llm_calls = parse_check_llm_calls(reply.get("check_llm_calls"), default=False)
 
         with self._state_lock:
             self.negotiated_version = chosen
@@ -911,6 +955,7 @@ class DirectiveClient:
             elif "tool_classes" not in reply:
                 self.tool_classes = None
             self.approval_timeout_sec = parsed_approval_timeout
+            self.check_llm_calls = parsed_check_llm_calls
             self.auth_rejected = False
             self._handshake_attempted = True
 
@@ -1050,9 +1095,18 @@ class DirectiveClient:
     ) -> Directive | None:
         """Request a Supervisor directive synchronously with strict timeout & bounded retries (REQ-5.6..5.10)."""
         req_start = time.monotonic()
-        is_tool_gate = isinstance(request, dict) and request.get("kind") == "tool_gate"
-        default_for_req = self.get_approval_timeout_sec() if is_tool_gate else self.default_timeout
+        req_kind = request.get("kind") if isinstance(request, dict) else None
+        is_tool_gate = req_kind == "tool_gate"
+        is_llm_gate = req_kind == "llm_gate"
+        if is_tool_gate:
+            default_for_req = self.get_approval_timeout_sec()
+        elif is_llm_gate:
+            default_for_req = min(self.default_timeout, MAX_LLM_GATE_TIMEOUT_SEC)
+        else:
+            default_for_req = self.default_timeout
         eff_timeout = parse_directive_timeout(timeout, default=default_for_req)
+        if is_llm_gate:
+            eff_timeout = min(eff_timeout, MAX_LLM_GATE_TIMEOUT_SEC)
         deadline = req_start + eff_timeout
         _, corr_id, op_class = self._prepare_request_envelope(request)
 
@@ -1229,9 +1283,18 @@ class DirectiveClient:
     ) -> Directive | None:
         """Request a Supervisor directive asynchronously without blocking the event loop (REQ-5.6..5.10)."""
         req_start = time.monotonic()
-        is_tool_gate = isinstance(request, dict) and request.get("kind") == "tool_gate"
-        default_for_req = self.get_approval_timeout_sec() if is_tool_gate else self.default_timeout
+        req_kind = request.get("kind") if isinstance(request, dict) else None
+        is_tool_gate = req_kind == "tool_gate"
+        is_llm_gate = req_kind == "llm_gate"
+        if is_tool_gate:
+            default_for_req = self.get_approval_timeout_sec()
+        elif is_llm_gate:
+            default_for_req = min(self.default_timeout, MAX_LLM_GATE_TIMEOUT_SEC)
+        else:
+            default_for_req = self.default_timeout
         eff_timeout = parse_directive_timeout(timeout, default=default_for_req)
+        if is_llm_gate:
+            eff_timeout = min(eff_timeout, MAX_LLM_GATE_TIMEOUT_SEC)
         deadline = req_start + eff_timeout
         _, corr_id, op_class = self._prepare_request_envelope(request)
         lock = self._get_async_lock()

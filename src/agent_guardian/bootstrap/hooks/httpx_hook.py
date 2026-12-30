@@ -29,7 +29,10 @@ from agent_guardian.bootstrap.context import (
 from agent_guardian.bootstrap.directive_client import (
     DEFAULT_MAX_DIRECTIVE_REISSUES,
     Directive,
+    GuardianRunAborted,
+    MAX_LLM_GATE_TIMEOUT_SEC,
     OP_CLASS_READ_ONLY,
+    STEER_MESSAGE_PREFIX,
     clamp_retry_delay_sec,
     extract_steer_message,
     get_active_directive_client,
@@ -275,6 +278,15 @@ def _extract_httpx_model(request: Any) -> str | None:
     return str(val).strip() if isinstance(val, str) and val.strip() else None
 
 
+def _is_chat_completions_path(path: str | None) -> bool:
+    """Return True when an HTTP path targets a /chat/completions endpoint."""
+    return isinstance(path, str) and path.rstrip("/").endswith("/chat/completions")
+
+
+_LLM_GATE_ALLOW_ACTIONS = frozenset({"CONTINUE", "OBSERVE_ONLY", "APPROVE"})
+_LLM_GATE_ABORT_ACTIONS = frozenset({"ABORT", "TERMINATE"})
+
+
 def _apply_httpx_directive_rewrite(
     mod: Any,
     request: Any,
@@ -283,6 +295,7 @@ def _apply_httpx_directive_rewrite(
     provider: str,
     host: str,
     current_model: str | None,
+    steer_prefix: str = "",
 ) -> Any | None:
     """Build a modified httpx.Request for FALLBACK_MODEL or STEER, or return None on refusal (REQ-2.5, REQ-7.3)."""
     body = _read_httpx_json_body(request)
@@ -303,7 +316,7 @@ def _apply_httpx_directive_rewrite(
             return None
         updated_body = {**body, "model": new_model}
     elif directive.action == "STEER":
-        steer_msg, steer_err = extract_steer_message(directive.parameters)
+        steer_msg, steer_err = extract_steer_message(directive.parameters, prefix=steer_prefix)
         msgs = body.get("messages")
         if steer_msg is None or not isinstance(msgs, list):
             log_telemetry_warning(
@@ -334,6 +347,47 @@ def _apply_httpx_directive_rewrite(
     except Exception as exc:
         log_telemetry_warning(f"Failed to construct rewritten httpx request for {directive.action}", exc)
         return None
+
+
+def _apply_httpx_llm_gate_directive(
+    mod: Any,
+    request: Any,
+    directive: Directive | None,
+    *,
+    corr_id: str,
+    provider: str,
+    host: str,
+    current_model: str | None,
+) -> Any:
+    """Apply advisory pre-call llm_gate directive to a direct httpx /chat/completions request."""
+    if directive is None or directive.is_fallback:
+        return request
+    if directive.action in _LLM_GATE_ALLOW_ACTIONS:
+        return request
+    if directive.action in _LLM_GATE_ABORT_ACTIONS:
+        reason_param = directive.parameters.get("reason")
+        reason_str = str(reason_param).strip() if isinstance(reason_param, str) and reason_param.strip() else None
+        raise GuardianRunAborted(
+            action=directive.action,
+            reason=reason_str,
+            correlation_id=corr_id,
+            model=current_model,
+        )
+    if directive.action == "STEER":
+        rewritten = _apply_httpx_directive_rewrite(
+            mod,
+            request,
+            directive,
+            provider=provider,
+            host=host,
+            current_model=current_model,
+            steer_prefix=STEER_MESSAGE_PREFIX,
+        )
+        return rewritten if rewritten is not None else request
+    log_telemetry_warning(
+        f"Ignoring unsupported llm_gate directive action {directive.action!r} in httpx hook"
+    )
+    return request
 
 
 def _build_and_dispatch(
@@ -494,6 +548,51 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
         active_request = request
 
         try:
+            if dc is not None and canonical:
+                try:
+                    _, gate_host, gate_path = _extract_request_details(active_request)
+                    if _is_chat_completions_path(gate_path):
+                        dc.ensure_handshake_sync(timeout=min(dc.connect_timeout, MAX_LLM_GATE_TIMEOUT_SEC))
+                        if dc.should_check_llm_calls():
+                            gate_provider = infer_provider(gate_host)
+                            gate_model = _extract_httpx_model(active_request)
+                            gate_directive = dc.request_directive_sync(
+                                {
+                                    "kind": "llm_gate",
+                                    "correlation_id": correlation_id,
+                                    "operation_class": OP_CLASS_READ_ONLY,
+                                    "model": gate_model,
+                                    "provider": gate_provider,
+                                    "transport": "httpx",
+                                    "operation_context": {
+                                        "step_id": parent_step_id,
+                                        "parent_correlation_id": parent_corr_id,
+                                        "node_name": get_current_node_name(),
+                                        "graph_run_id": get_current_graph_run_id(),
+                                        "host": gate_host,
+                                        "path": gate_path,
+                                    },
+                                },
+                                timeout=min(dc.default_timeout, MAX_LLM_GATE_TIMEOUT_SEC),
+                            )
+                            active_request = _apply_httpx_llm_gate_directive(
+                                mod,
+                                active_request,
+                                gate_directive,
+                                corr_id=correlation_id,
+                                provider=gate_provider,
+                                host=gate_host,
+                                current_model=gate_model,
+                            )
+                except GuardianRunAborted:
+                    error_class = "GuardianRunAborted"
+                    raise
+                except Exception as gate_exc:
+                    log_telemetry_warning(
+                        "Pre-call llm_gate check failed in httpx sync hook; continuing unchanged",
+                        gate_exc,
+                    )
+
             for reissue_idx in range(DEFAULT_MAX_DIRECTIVE_REISSUES + 1):
                 error_class = None
                 http_status = None
@@ -665,6 +764,51 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
         active_request = request
 
         try:
+            if dc is not None and canonical:
+                try:
+                    _, gate_host, gate_path = _extract_request_details(active_request)
+                    if _is_chat_completions_path(gate_path):
+                        await dc.ensure_handshake_async(timeout=min(dc.connect_timeout, MAX_LLM_GATE_TIMEOUT_SEC))
+                        if dc.should_check_llm_calls():
+                            gate_provider = infer_provider(gate_host)
+                            gate_model = _extract_httpx_model(active_request)
+                            gate_directive = await dc.request_directive_async(
+                                {
+                                    "kind": "llm_gate",
+                                    "correlation_id": correlation_id,
+                                    "operation_class": OP_CLASS_READ_ONLY,
+                                    "model": gate_model,
+                                    "provider": gate_provider,
+                                    "transport": "httpx",
+                                    "operation_context": {
+                                        "step_id": parent_step_id,
+                                        "parent_correlation_id": parent_corr_id,
+                                        "node_name": get_current_node_name(),
+                                        "graph_run_id": get_current_graph_run_id(),
+                                        "host": gate_host,
+                                        "path": gate_path,
+                                    },
+                                },
+                                timeout=min(dc.default_timeout, MAX_LLM_GATE_TIMEOUT_SEC),
+                            )
+                            active_request = _apply_httpx_llm_gate_directive(
+                                mod,
+                                active_request,
+                                gate_directive,
+                                corr_id=correlation_id,
+                                provider=gate_provider,
+                                host=gate_host,
+                                current_model=gate_model,
+                            )
+                except GuardianRunAborted:
+                    error_class = "GuardianRunAborted"
+                    raise
+                except Exception as gate_exc:
+                    log_telemetry_warning(
+                        "Pre-call llm_gate check failed in httpx async hook; continuing unchanged",
+                        gate_exc,
+                    )
+
             for reissue_idx in range(DEFAULT_MAX_DIRECTIVE_REISSUES + 1):
                 error_class = None
                 http_status = None

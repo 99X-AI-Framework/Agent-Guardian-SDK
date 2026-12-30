@@ -30,7 +30,11 @@ from agent_guardian.bootstrap.context import (
 )
 from agent_guardian.bootstrap.directive_client import (
     DEFAULT_MAX_DIRECTIVE_REISSUES,
+    Directive,
+    GuardianRunAborted,
+    MAX_LLM_GATE_TIMEOUT_SEC,
     OP_CLASS_READ_ONLY,
+    STEER_MESSAGE_PREFIX,
     clamp_retry_delay_sec,
     extract_steer_message,
     get_active_directive_client,
@@ -366,6 +370,49 @@ def _classify_openai_exception(exc: BaseException) -> tuple[str, int | None, str
     return error_class, http_status, retry_after
 
 
+_LLM_GATE_ALLOW_ACTIONS = frozenset({"CONTINUE", "OBSERVE_ONLY", "APPROVE"})
+_LLM_GATE_ABORT_ACTIONS = frozenset({"ABORT", "TERMINATE"})
+
+
+def _apply_openai_llm_gate_directive(
+    directive: Directive | None,
+    active_kwargs: dict[str, Any],
+    *,
+    corr_id: str,
+    model: str | None,
+) -> tuple[dict[str, Any], bool]:
+    """Handle advisory pre-call llm_gate directive for OpenAI calls; return (kwargs, was_steered)."""
+    if directive is None or directive.is_fallback:
+        return active_kwargs, False
+    if directive.action in _LLM_GATE_ALLOW_ACTIONS:
+        return active_kwargs, False
+    if directive.action in _LLM_GATE_ABORT_ACTIONS:
+        reason_param = directive.parameters.get("reason")
+        reason_str = str(reason_param).strip() if isinstance(reason_param, str) and reason_param.strip() else None
+        raise GuardianRunAborted(
+            action=directive.action,
+            reason=reason_str,
+            correlation_id=corr_id,
+            model=model,
+        )
+    if directive.action == "STEER":
+        steer_msg, steer_err = extract_steer_message(
+            directive.parameters,
+            prefix=STEER_MESSAGE_PREFIX,
+        )
+        cur_msgs = active_kwargs.get("messages")
+        if steer_msg is None or not isinstance(cur_msgs, (list, tuple)):
+            log_telemetry_warning(
+                f"Refused STEER llm_gate directive in OpenAI hook: {steer_err or 'messages list missing'}"
+            )
+            return active_kwargs, False
+        return {**active_kwargs, "messages": [*list(cur_msgs), steer_msg]}, True
+    log_telemetry_warning(
+        f"Ignoring unsupported llm_gate directive action {directive.action!r} in OpenAI hook"
+    )
+    return active_kwargs, False
+
+
 def _build_and_dispatch(
     worker: Any,
     *,
@@ -553,6 +600,46 @@ def _apply_openai_patch(detected_ver: str | None) -> HookStatus:
                 client_base_url = str(getattr(getattr(self, "_client", None), "base_url", "") or "")
 
                 try:
+                    if dc is not None and canonical:
+                        try:
+                            dc.ensure_handshake_sync(timeout=min(dc.connect_timeout, MAX_LLM_GATE_TIMEOUT_SEC))
+                            if dc.should_check_llm_calls():
+                                gate_directive = dc.request_directive_sync(
+                                    {
+                                        "kind": "llm_gate",
+                                        "correlation_id": corr_id,
+                                        "operation_class": OP_CLASS_READ_ONLY,
+                                        "model": requested_model,
+                                        "provider": "sdk:openai",
+                                        "transport": "sdk",
+                                        "operation_context": {
+                                            "step_id": step_id,
+                                            "parent_correlation_id": parent_corr_id,
+                                            "node_name": get_current_node_name(),
+                                            "graph_run_id": get_current_graph_run_id(),
+                                            "endpoint": "chat.completions.create",
+                                            "base_url": client_base_url,
+                                        },
+                                    },
+                                    timeout=min(dc.default_timeout, MAX_LLM_GATE_TIMEOUT_SEC),
+                                )
+                                active_kwargs, steered = _apply_openai_llm_gate_directive(
+                                    gate_directive,
+                                    active_kwargs,
+                                    corr_id=corr_id,
+                                    model=requested_model,
+                                )
+                                if steered:
+                                    sdk_args, _, idem_present = _build_sdk_arguments(active_kwargs)
+                        except GuardianRunAborted:
+                            error_class = "GuardianRunAborted"
+                            raise
+                        except Exception as gate_exc:
+                            log_telemetry_warning(
+                                "Pre-call llm_gate check failed in OpenAI sync hook; continuing unchanged",
+                                gate_exc,
+                            )
+
                     for reissue_idx in range(DEFAULT_MAX_DIRECTIVE_REISSUES + 1):
                         error_class = None
                         http_status = None
@@ -722,6 +809,46 @@ def _apply_openai_patch(detected_ver: str | None) -> HookStatus:
                 client_base_url = str(getattr(getattr(self, "_client", None), "base_url", "") or "")
 
                 try:
+                    if dc is not None and canonical:
+                        try:
+                            await dc.ensure_handshake_async(timeout=min(dc.connect_timeout, MAX_LLM_GATE_TIMEOUT_SEC))
+                            if dc.should_check_llm_calls():
+                                gate_directive = await dc.request_directive_async(
+                                    {
+                                        "kind": "llm_gate",
+                                        "correlation_id": corr_id,
+                                        "operation_class": OP_CLASS_READ_ONLY,
+                                        "model": requested_model,
+                                        "provider": "sdk:openai",
+                                        "transport": "sdk",
+                                        "operation_context": {
+                                            "step_id": step_id,
+                                            "parent_correlation_id": parent_corr_id,
+                                            "node_name": get_current_node_name(),
+                                            "graph_run_id": get_current_graph_run_id(),
+                                            "endpoint": "chat.completions.create",
+                                            "base_url": client_base_url,
+                                        },
+                                    },
+                                    timeout=min(dc.default_timeout, MAX_LLM_GATE_TIMEOUT_SEC),
+                                )
+                                active_kwargs, steered = _apply_openai_llm_gate_directive(
+                                    gate_directive,
+                                    active_kwargs,
+                                    corr_id=corr_id,
+                                    model=requested_model,
+                                )
+                                if steered:
+                                    sdk_args, _, idem_present = _build_sdk_arguments(active_kwargs)
+                        except GuardianRunAborted:
+                            error_class = "GuardianRunAborted"
+                            raise
+                        except Exception as gate_exc:
+                            log_telemetry_warning(
+                                "Pre-call llm_gate check failed in OpenAI async hook; continuing unchanged",
+                                gate_exc,
+                            )
+
                     for reissue_idx in range(DEFAULT_MAX_DIRECTIVE_REISSUES + 1):
                         error_class = None
                         http_status = None
