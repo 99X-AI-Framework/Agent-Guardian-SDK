@@ -36,8 +36,10 @@ All `"1.1"` messages retain the exact 10 envelope fields of `"1.0"`, with `"prot
 ### 2.4 Additive Extensions to Existing Payloads in `"1.1"`
 - **`LLM_CALL`:**
   - `provider` extended with `"requests"` and `"sdk:<name>"` (`^sdk:[A-Za-z0-9_.-]+$`).
-  - `output_sample` may be non-empty up to `4096` chars (further truncated in-worker to `max_output_chars`, default `500`).
-  - `arguments` requires `{method, host, path}` strings for HTTP calls (`httpx`/`requests`) while allowing SDK metadata objects when `transport == "sdk"` or `provider` starts with `"sdk:"`.
+  - `output_sample` may be non-empty up to `4096` chars (further truncated in-worker to `GUARDIAN_MAX_OUTPUT_CHARS`, default `500`). For canonical direct HTTP calls whose path does not end in `/chat/completions`, `/completions`, `/responses`, or `/embeddings`, `output_sample` carries redacted text or JSON response content only when already materialized in memory (streaming responses are never read and non-text/non-JSON content types are skipped).
+  - `arguments` requires `{method, host, path}` strings for HTTP calls (`httpx`/`requests`) while allowing SDK metadata objects when `transport == "sdk"` or `provider` starts with `"sdk:"`. For canonical direct non-LLM HTTP calls (paths not ending in `/chat/completions`, `/completions`, `/responses`, or `/embeddings`), `arguments` also carries:
+    - `request_fingerprint` (`string`): 64-char SHA-256 hex digest of HTTP method, canonical URL with sorted query parameters, and up to the first 1 MiB of materialized request body bytes.
+    - `request_preview` (`string`): secret-redacted preview of at most `200` characters built from the sorted query string and compact JSON body (when JSON), reusing `redaction.py` secret keys and never including headers or cookies.
   - Optional fields: `transport` (`"httpx" | "requests" | "sdk"`), `http_status` (`int 100..599 | null`), `error_class` (`string | null`), `retry_after` (`string | null`), `idempotency_key_present` (`bool`), `model` (`string | null`), `canonical_owner` (`bool`), `token_usage` (`object | null`).
 - **`TOOL_EXECUTION`:** optional `operation_id` (`string | null`) and `idempotency_key` (`string | null`).
 - **`HEARTBEAT`:** optional `inflight_requests` (`int >= 0`) and `oldest_inflight_ms` (`int >= 0 | null`) for Stage 6 hang diagnosis.

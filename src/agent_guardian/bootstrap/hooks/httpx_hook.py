@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import functools
 import json
+import os
 import sys
 import threading
 import time
@@ -40,6 +41,13 @@ from agent_guardian.bootstrap.directive_client import (
     normalize_operation_class,
     validate_same_provider_fallback,
 )
+from agent_guardian.bootstrap.fingerprint import (
+    MAX_FINGERPRINT_BODY_BYTES,
+    build_request_preview,
+    compute_request_fingerprint,
+    extract_response_output_sample,
+    is_llm_endpoint_path,
+)
 from agent_guardian.bootstrap.hook_report import (
     ARMED_HOOK_REASON,
     HOOK_STATE_ACTIVE,
@@ -50,8 +58,13 @@ from agent_guardian.bootstrap.hook_report import (
     detect_package_version,
     report_late_hook_failure,
 )
+from agent_guardian.bootstrap.hooks.langchain_callbacks import (
+    DEFAULT_MAX_OUTPUT_CHARS,
+    parse_max_output_chars,
+)
 from agent_guardian.bootstrap.lazy_import import when_imported
 from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
+from agent_guardian.contract import MAX_LLM_OUTPUT_SAMPLE_CHARS_V1_1
 
 
 _PATCH_LOCK = threading.Lock()
@@ -61,6 +74,7 @@ _WATCH_REGISTERED: set[str] = set()
 _DETECTED_VERSION: str | None = None
 _ORIGINAL_SENDS: list[tuple[Any, Any, Any]] = []
 _ACTIVE_WORKER: Any = None
+_EXPLICIT_MAX_OUTPUT_CHARS: int | None = None
 
 _FALLBACK_LOCK = threading.Lock()
 _FALLBACK_SEQ = 0
@@ -254,6 +268,31 @@ def _worker_protocol_version(worker: Any) -> str:
     if isinstance(ver, str) and ver in {"1.0", "1.1"}:
         return ver
     return "1.0"
+
+
+def _resolve_max_output_chars() -> int:
+    """Resolve bounded output_sample truncation limit for direct HTTP responses."""
+    if _EXPLICIT_MAX_OUTPUT_CHARS is not None:
+        bound = _EXPLICIT_MAX_OUTPUT_CHARS
+    else:
+        bound = parse_max_output_chars(
+            os.environ.get("GUARDIAN_MAX_OUTPUT_CHARS"),
+            default=DEFAULT_MAX_OUTPUT_CHARS,
+        )
+    return min(max(1, int(bound)), MAX_LLM_OUTPUT_SAMPLE_CHARS_V1_1)
+
+
+def _extract_httpx_body_bytes(request: Any) -> bytes | None:
+    """Return materialized request body bytes without consuming streaming request bodies."""
+    try:
+        raw = getattr(request, "__dict__", {}).get("_content")
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw[:MAX_FINGERPRINT_BODY_BYTES])
+        if isinstance(raw, memoryview):
+            return bytes(raw[:MAX_FINGERPRINT_BODY_BYTES])
+    except Exception:
+        pass
+    return None
 
 
 def _read_httpx_json_body(request: Any) -> dict[str, Any] | None:
@@ -454,6 +493,8 @@ def _emit_httpx_telemetry(
     retry_after: str | None = None,
     canonical_owner: bool | None = None,
     worker: Any = None,
+    response: Any = None,
+    is_stream_request: bool = False,
 ) -> None:
     target_worker = _ACTIVE_WORKER if worker is None else worker
     if target_worker is None:
@@ -469,15 +510,39 @@ def _emit_httpx_telemetry(
     step_id = _allocate_step_id(target_worker, parent_step_id, is_transport_detail)
     resolved_corr_id = correlation_id if correlation_id else str(uuid.uuid4())
 
+    arguments: dict[str, Any] = {
+        "method": method,
+        "host": host,
+        "path": path,
+    }
+    output_sample = ""
+
+    if proto_ver == "1.1" and resolved_canonical and not is_llm_endpoint_path(path):
+        try:
+            url_str = str(getattr(request, "url", "") or "")
+            body_bytes = _extract_httpx_body_bytes(request)
+            arguments["request_fingerprint"] = compute_request_fingerprint(method, url_str, body_bytes)
+            arguments["request_preview"] = build_request_preview(url_str, body_bytes)
+            if response is not None:
+                output_sample = extract_response_output_sample(
+                    response,
+                    max_chars=_resolve_max_output_chars(),
+                    is_stream_request=is_stream_request,
+                )
+        except Exception as exc:
+            log_telemetry_warning("Failed to compute httpx request fingerprint/preview; sending base event", exc)
+            arguments = {
+                "method": method,
+                "host": host,
+                "path": path,
+            }
+            output_sample = ""
+
     payload: dict[str, Any] = {
         "tool_name": None,
         "provider": infer_provider(host),
-        "arguments": {
-            "method": method,
-            "host": host,
-            "path": path,
-        },
-        "output_sample": "",
+        "arguments": arguments,
+        "output_sample": output_sample,
         "status": status,
         "duration_ms": max(0, int(duration_ms)),
         "is_transport_detail": is_transport_detail,
@@ -546,6 +611,8 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
         can_recover = canonical or in_tool_only
         dc = get_active_directive_client(worker) if (can_recover and proto_ver != "1.0") else None
         active_request = request
+        is_stream_req = bool(kwargs.get("stream", False))
+        final_response: Any = None
 
         try:
             if dc is not None and canonical:
@@ -599,9 +666,11 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
                 retry_after = None
                 caught_exc: Exception | None = None
                 response: Any = None
+                final_response = None
                 try:
                     # REQ-2.5: forward request, args, and kwargs unchanged unless a directive created active_request.
                     response = orig_sync_send(self, active_request, *args, **kwargs)
+                    final_response = response
                     try:
                         status_code = getattr(response, "status_code", 200)
                         is_int_code = isinstance(status_code, int) and not isinstance(status_code, bool)
@@ -725,6 +794,8 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
                     retry_after=retry_after,
                     canonical_owner=canonical,
                     worker=worker,
+                    response=final_response,
+                    is_stream_request=is_stream_req,
                 )
             except Exception as exc:
                 log_telemetry_warning("Failed to finalize httpx sync telemetry", exc)
@@ -762,6 +833,8 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
         can_recover = canonical or in_tool_only
         dc = get_active_directive_client(worker) if (can_recover and proto_ver != "1.0") else None
         active_request = request
+        is_stream_req = bool(kwargs.get("stream", False))
+        final_response: Any = None
 
         try:
             if dc is not None and canonical:
@@ -815,9 +888,11 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
                 retry_after = None
                 caught_exc: Exception | None = None
                 response: Any = None
+                final_response = None
                 try:
                     # REQ-2.5, REQ-2.6: await original async send without blocking event loop or mutating payload.
                     response = await orig_async_send(self, active_request, *args, **kwargs)
+                    final_response = response
                     try:
                         status_code = getattr(response, "status_code", 200)
                         is_int_code = isinstance(status_code, int) and not isinstance(status_code, bool)
@@ -940,6 +1015,8 @@ def _patch_httpx_module(mod: Any) -> tuple[Any, Any, Any] | None:
                     retry_after=retry_after,
                     canonical_owner=canonical,
                     worker=worker,
+                    response=final_response,
+                    is_stream_request=is_stream_req,
                 )
             except Exception as exc:
                 log_telemetry_warning("Failed to finalize httpx async telemetry", exc)
@@ -1050,9 +1127,18 @@ def _arm_httpx2_if_available() -> None:
     when_imported("httpx2", _on_httpx2_imported)
 
 
-def install_httpx_hook(worker: Any = None) -> HookStatus:
+def install_httpx_hook(
+    worker: Any = None,
+    max_output_chars: int | str | None = None,
+) -> HookStatus:
     """Idempotently arm or patch httpx (and httpx2 if installed) Client.send and AsyncClient.send (REQ-1.3)."""
-    global _ARMED, _ACTIVE_WORKER, _DETECTED_VERSION
+    global _ARMED, _ACTIVE_WORKER, _DETECTED_VERSION, _EXPLICIT_MAX_OUTPUT_CHARS
+
+    resolved_max_output = (
+        parse_max_output_chars(max_output_chars, default=DEFAULT_MAX_OUTPUT_CHARS)
+        if max_output_chars is not None
+        else None
+    )
 
     avail = check_module_available("httpx")
     if not avail.installed:
@@ -1079,6 +1165,7 @@ def install_httpx_hook(worker: Any = None) -> HookStatus:
 
     with _PATCH_LOCK:
         _ACTIVE_WORKER = worker
+        _EXPLICIT_MAX_OUTPUT_CHARS = resolved_max_output
         _ARMED = True
         _DETECTED_VERSION = detected_ver
         already_loaded = sys.modules.get("httpx") is not None
@@ -1142,14 +1229,17 @@ def install_httpx_hook(worker: Any = None) -> HookStatus:
     )
 
 
-def install_httpx_hook_bool(worker: Any = None) -> bool:
+def install_httpx_hook_bool(
+    worker: Any = None,
+    max_output_chars: int | str | None = None,
+) -> bool:
     """Backward-compatible boolean wrapper around install_httpx_hook."""
-    return bool(install_httpx_hook(worker))
+    return bool(install_httpx_hook(worker, max_output_chars=max_output_chars))
 
 
 def uninstall_httpx_hook() -> None:
     """Restore original Client.send and AsyncClient.send methods and clear in-flight table."""
-    global _IS_PATCHED, _ARMED, _ACTIVE_WORKER, _DETECTED_VERSION
+    global _IS_PATCHED, _ARMED, _ACTIVE_WORKER, _DETECTED_VERSION, _EXPLICIT_MAX_OUTPUT_CHARS
 
     with _PATCH_LOCK:
         while _ORIGINAL_SENDS:
@@ -1163,6 +1253,7 @@ def uninstall_httpx_hook() -> None:
         _ARMED = False
         _ACTIVE_WORKER = None
         _DETECTED_VERSION = None
+        _EXPLICIT_MAX_OUTPUT_CHARS = None
 
     with _INFLIGHT_LOCK:
         _INFLIGHT_REQUESTS.clear()

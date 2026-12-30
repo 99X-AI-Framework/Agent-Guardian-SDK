@@ -204,8 +204,8 @@ def _bootstrap() -> None:
         worker.start()
         _install_exit_status_hooks(worker)
 
-        httpx_status = install_httpx_hook(worker)
-        requests_status = install_requests_hook(worker)
+        httpx_status = install_httpx_hook(worker, max_output_chars=max_output_chars)  # INTEGRATION(M1 -> M1)
+        requests_status = install_requests_hook(worker, max_output_chars=max_output_chars)  # INTEGRATION(M1 -> M1)
         openai_status = install_openai_hook(worker, max_output_chars=max_output_chars)
         lc_status = install_langchain_hook(worker, max_output_chars=max_output_chars)
         lg_status = install_langgraph_adapter(worker, langchain_status=lc_status)

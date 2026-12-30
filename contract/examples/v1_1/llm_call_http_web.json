@@ -1,0 +1,33 @@
+{
+  "protocol_version": "1.1",
+  "message_id": "10101010-1111-4111-8111-111111111110",
+  "run_id": "run-v11-demo-001",
+  "step_id": "step-3",
+  "correlation_id": "20202020-2222-4222-8222-222222222210",
+  "parent_correlation_id": null,
+  "seq": 6,
+  "event_type": "LLM_CALL",
+  "timestamp": "2026-12-25T10:00:03Z",
+  "payload": {
+    "tool_name": null,
+    "provider": "local",
+    "transport": "httpx",
+    "model": null,
+    "canonical_owner": true,
+    "http_status": 200,
+    "error_class": null,
+    "retry_after": null,
+    "idempotency_key_present": false,
+    "arguments": {
+      "method": "GET",
+      "host": "127.0.0.1:9200",
+      "path": "/search",
+      "request_fingerprint": "eb32c1e414991ce82627b9e70c6706870d65da88dd5fe715db45baf4d65b8ffe",
+      "request_preview": "page=1&q=laptops"
+    },
+    "output_sample": "{\"items\":[\"ThinkPad X1\",\"MacBook Air\"],\"page\":1}",
+    "status": "SUCCESS",
+    "duration_ms": 18,
+    "is_transport_detail": false
+  }
+}

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import functools
 import json
+import os
 import sys
 import threading
 import time
@@ -39,6 +40,13 @@ from agent_guardian.bootstrap.directive_client import (
     normalize_operation_class,
     validate_same_provider_fallback,
 )
+from agent_guardian.bootstrap.fingerprint import (
+    MAX_FINGERPRINT_BODY_BYTES,
+    build_request_preview,
+    compute_request_fingerprint,
+    extract_response_output_sample,
+    is_llm_endpoint_path,
+)
 from agent_guardian.bootstrap.hook_report import (
     ARMED_HOOK_REASON,
     HOOK_STATE_ACTIVE,
@@ -49,8 +57,13 @@ from agent_guardian.bootstrap.hook_report import (
     detect_package_version,
     report_late_hook_failure,
 )
+from agent_guardian.bootstrap.hooks.langchain_callbacks import (
+    DEFAULT_MAX_OUTPUT_CHARS,
+    parse_max_output_chars,
+)
 from agent_guardian.bootstrap.lazy_import import when_imported
 from agent_guardian.bootstrap.safety import log_telemetry_warning, safe_telemetry
+from agent_guardian.contract import MAX_LLM_OUTPUT_SAMPLE_CHARS_V1_1
 
 
 _PATCH_LOCK = threading.Lock()
@@ -61,6 +74,7 @@ _DETECTED_VERSION: str | None = None
 _ORIGINAL_SEND: Any = None
 _PATCHED_SESSION_CLS: Any = None
 _ACTIVE_WORKER: Any = None
+_EXPLICIT_MAX_OUTPUT_CHARS: int | None = None
 
 _FALLBACK_LOCK = threading.Lock()
 _FALLBACK_SEQ = 0
@@ -196,6 +210,33 @@ def _worker_protocol_version(worker: Any) -> str:
     if isinstance(ver, str) and ver in {"1.0", "1.1"}:
         return ver
     return "1.1"
+
+
+def _resolve_max_output_chars() -> int:
+    """Resolve bounded output_sample truncation limit for direct HTTP responses."""
+    if _EXPLICIT_MAX_OUTPUT_CHARS is not None:
+        bound = _EXPLICIT_MAX_OUTPUT_CHARS
+    else:
+        bound = parse_max_output_chars(
+            os.environ.get("GUARDIAN_MAX_OUTPUT_CHARS"),
+            default=DEFAULT_MAX_OUTPUT_CHARS,
+        )
+    return min(max(1, int(bound)), MAX_LLM_OUTPUT_SAMPLE_CHARS_V1_1)
+
+
+def _extract_requests_body_bytes(request: Any) -> bytes | None:
+    """Return materialized PreparedRequest body bytes without consuming streaming bodies."""
+    try:
+        body = getattr(request, "body", None)
+        if isinstance(body, (bytes, bytearray)):
+            return bytes(body[:MAX_FINGERPRINT_BODY_BYTES])
+        if isinstance(body, memoryview):
+            return bytes(body[:MAX_FINGERPRINT_BODY_BYTES])
+        if isinstance(body, str):
+            return body.encode("utf-8", errors="replace")[:MAX_FINGERPRINT_BODY_BYTES]
+    except Exception:
+        pass
+    return None
 
 
 def _read_requests_json_body(request: Any) -> dict[str, Any] | None:
@@ -385,6 +426,8 @@ def _emit_requests_telemetry(
     parent_step_id: str | None,
     canonical_owner: bool | None = None,
     correlation_id: str | None = None,
+    response: Any = None,
+    is_stream_request: bool = False,
 ) -> None:
     worker = _ACTIVE_WORKER
     if worker is None:
@@ -400,15 +443,39 @@ def _emit_requests_telemetry(
     step_id = _allocate_step_id(worker, parent_step_id, is_transport_detail)
     resolved_corr_id = correlation_id if correlation_id else str(uuid.uuid4())
 
+    arguments: dict[str, Any] = {
+        "method": method,
+        "host": host,
+        "path": path,
+    }
+    output_sample = ""
+
+    if proto_ver == "1.1" and resolved_canonical and not is_llm_endpoint_path(path):
+        try:
+            url_str = str(getattr(request, "url", "") or "")
+            body_bytes = _extract_requests_body_bytes(request)
+            arguments["request_fingerprint"] = compute_request_fingerprint(method, url_str, body_bytes)
+            arguments["request_preview"] = build_request_preview(url_str, body_bytes)
+            if response is not None:
+                output_sample = extract_response_output_sample(
+                    response,
+                    max_chars=_resolve_max_output_chars(),
+                    is_stream_request=is_stream_request,
+                )
+        except Exception as exc:
+            log_telemetry_warning("Failed to compute requests fingerprint/preview; sending base event", exc)
+            arguments = {
+                "method": method,
+                "host": host,
+                "path": path,
+            }
+            output_sample = ""
+
     payload: dict[str, Any] = {
         "tool_name": None,
         "provider": infer_requests_provider(host, protocol_version=proto_ver),
-        "arguments": {
-            "method": method,
-            "host": host,
-            "path": path,
-        },
-        "output_sample": "",
+        "arguments": arguments,
+        "output_sample": output_sample,
         "status": status,
         "duration_ms": max(0, int(duration_ms)),
         "is_transport_detail": is_transport_detail,
@@ -498,6 +565,8 @@ def _apply_requests_patch(detected_ver: str | None) -> HookStatus:
                 dc = get_active_directive_client(worker_ref) if (can_recover and proto_ver != "1.0") else None
                 corr_id = str(uuid.uuid4())
                 active_request = request
+                is_stream_req = bool(kwargs.get("stream", False))
+                final_response: Any = None
 
                 try:
                     if dc is not None and canonical:
@@ -550,9 +619,11 @@ def _apply_requests_patch(detected_ver: str | None) -> HookStatus:
                         retry_after = None
                         caught_exc: BaseException | None = None
                         response: Any = None
+                        final_response = None
                         try:
                             # REQ-2.5: forward request and kwargs unchanged unless a directive created active_request.
                             response = orig_send(self, active_request, **kwargs)
+                            final_response = response
                             http_status, retry_after = _extract_response_metadata(response)
                             status = "ERROR" if (http_status is not None and http_status >= 400) else "SUCCESS"
                             if (
@@ -661,6 +732,8 @@ def _apply_requests_patch(detected_ver: str | None) -> HookStatus:
                             parent_step_id=parent_step_id,
                             canonical_owner=canonical,
                             correlation_id=corr_id,
+                            response=final_response,
+                            is_stream_request=is_stream_req,
                         )
                     except Exception as exc:
                         log_telemetry_warning("Failed to finalize requests telemetry", exc)
@@ -688,9 +761,18 @@ def _apply_requests_patch(detected_ver: str | None) -> HookStatus:
         )
 
 
-def install_requests_hook(worker: Any = None) -> HookStatus:
+def install_requests_hook(
+    worker: Any = None,
+    max_output_chars: int | str | None = None,
+) -> HookStatus:
     """Idempotently arm or patch requests.Session.send (REQ-1.3, REQ-2.1, REQ-2.3, REQ-2.5, REQ-2.6)."""
-    global _ARMED, _ACTIVE_WORKER, _DETECTED_VERSION
+    global _ARMED, _ACTIVE_WORKER, _DETECTED_VERSION, _EXPLICIT_MAX_OUTPUT_CHARS
+
+    resolved_max_output = (
+        parse_max_output_chars(max_output_chars, default=DEFAULT_MAX_OUTPUT_CHARS)
+        if max_output_chars is not None
+        else None
+    )
 
     avail = check_module_available("requests")
     if not avail.installed:
@@ -724,6 +806,7 @@ def install_requests_hook(worker: Any = None) -> HookStatus:
 
     with _PATCH_LOCK:
         _ACTIVE_WORKER = worker
+        _EXPLICIT_MAX_OUTPUT_CHARS = resolved_max_output
         _ARMED = True
         _DETECTED_VERSION = detected_ver
         already_loaded = sys.modules.get(watch_target) is not None
@@ -773,14 +856,18 @@ def install_requests_hook(worker: Any = None) -> HookStatus:
     )
 
 
-def install_requests_hook_bool(worker: Any = None) -> bool:
+def install_requests_hook_bool(
+    worker: Any = None,
+    max_output_chars: int | str | None = None,
+) -> bool:
     """Backward-compatible boolean wrapper around install_requests_hook."""
-    return bool(install_requests_hook(worker))
+    return bool(install_requests_hook(worker, max_output_chars=max_output_chars))
 
 
 def uninstall_requests_hook() -> None:
     """Restore original requests.Session.send method."""
-    global _IS_PATCHED, _ARMED, _ORIGINAL_SEND, _PATCHED_SESSION_CLS, _ACTIVE_WORKER, _DETECTED_VERSION
+    global _IS_PATCHED, _ARMED, _ORIGINAL_SEND, _PATCHED_SESSION_CLS, _ACTIVE_WORKER
+    global _DETECTED_VERSION, _EXPLICIT_MAX_OUTPUT_CHARS
 
     with _PATCH_LOCK:
         if _IS_PATCHED and _PATCHED_SESSION_CLS is not None and _ORIGINAL_SEND is not None:
@@ -794,3 +881,4 @@ def uninstall_requests_hook() -> None:
         _PATCHED_SESSION_CLS = None
         _ACTIVE_WORKER = None
         _DETECTED_VERSION = None
+        _EXPLICIT_MAX_OUTPUT_CHARS = None
