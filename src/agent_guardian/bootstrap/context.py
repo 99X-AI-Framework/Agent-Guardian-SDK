@@ -51,6 +51,21 @@ current_tool_correlation_id: ContextVar[str | None] = ContextVar(
     default=None,
 )
 
+current_tool_name: ContextVar[str | None] = ContextVar(
+    "current_tool_name",
+    default=None,
+)
+
+current_tool_operation_class: ContextVar[str | None] = ContextVar(
+    "current_tool_operation_class",
+    default=None,
+)
+
+current_tool_operation_id: ContextVar[str | None] = ContextVar(
+    "current_tool_operation_id",
+    default=None,
+)
+
 current_sdk_correlation_id: ContextVar[str | None] = ContextVar(
     "current_sdk_correlation_id",
     default=None,
@@ -103,6 +118,21 @@ def get_current_node_name() -> str | None:
 def get_current_sdk_correlation_id() -> str | None:
     """Return the active SDK request correlation_id, or None when outside sdk_request_context."""
     return current_sdk_correlation_id.get()
+
+
+def get_current_tool_name() -> str | None:
+    """Return the active enclosing tool name, or None when outside tool_context."""
+    return current_tool_name.get()
+
+
+def get_current_tool_operation_class() -> str | None:
+    """Return the active enclosing tool operation class, or None when outside tool_context."""
+    return current_tool_operation_class.get()
+
+
+def get_current_tool_operation_id() -> str | None:
+    """Return the active enclosing tool operation_id, or None when outside tool_context."""
+    return current_tool_operation_id.get()
 
 
 def in_node_context() -> bool:
@@ -169,17 +199,27 @@ def node_context(
 def tool_context(
     correlation_id: str | None,
     step_id: str | None = None,
+    *,
+    tool_name: str | None = None,
+    operation_class: str | None = None,
+    operation_id: str | None = None,
 ) -> Iterator[tuple[str | None, str | None]]:
-    """Bind correlation_id, step_id, and owner='tool' for the duration of a tool execution."""
+    """Bind correlation_id, step_id, tool metadata, and owner='tool' for the duration of a tool execution."""
     token_corr = current_correlation_id.set(correlation_id)
     token_step = current_step_id.set(step_id)
     token_tool_corr = current_tool_correlation_id.set(correlation_id)
+    token_tool_name = current_tool_name.set(tool_name)
+    token_tool_op_class = current_tool_operation_class.set(operation_class)
+    token_tool_op_id = current_tool_operation_id.set(operation_id)
     next_owner = OWNER_TOOL if correlation_id is not None else current_owner.get()
     token_owner = current_owner.set(next_owner)
     try:
         yield correlation_id, step_id
     finally:
         _safe_reset(current_owner, token_owner)
+        _safe_reset(current_tool_operation_id, token_tool_op_id)
+        _safe_reset(current_tool_operation_class, token_tool_op_class)
+        _safe_reset(current_tool_name, token_tool_name)
         _safe_reset(current_tool_correlation_id, token_tool_corr)
         _safe_reset(current_step_id, token_step)
         _safe_reset(current_correlation_id, token_corr)

@@ -25,7 +25,11 @@ from agent_guardian.bootstrap.context import (
 from agent_guardian.bootstrap.directive_client import (
     Directive,
     GuardianToolRejected,
+    MAX_STEER_MESSAGE_CHARS,
     OP_CLASS_NON_IDEMPOTENT,
+    OP_CLASS_READ_ONLY,
+    OP_CLASS_UNKNOWN,
+    extract_steer_message,
     get_active_directive_client,
     normalize_operation_class,
 )
@@ -62,6 +66,7 @@ DEFAULT_MAX_OUTPUT_CHARS = 500
 _MAX_OUTPUT_SAMPLE_LEN = DEFAULT_MAX_OUTPUT_CHARS
 
 _IDEMPOTENCY_KEYS = ("idempotency_key", "idempotency-key", "x_idempotency_key", "x-idempotency-key")
+STEER_GATE_PREFIX = "[Agent Guardian] "
 
 
 def parse_max_output_chars(
@@ -170,8 +175,22 @@ def _resolve_tool_operation_class(
     tool_instance: Any,
     arguments: dict[str, Any],
     config: Any = None,
+    *,
+    tool_classes: dict[str, str] | None = None,
 ) -> str:
-    """Resolve operation class for tool_gate / fail-closed decisions (default NON_IDEMPOTENT when gated)."""
+    """Resolve operation class for tool_gate / fail-closed decisions.
+
+    Supervisor policy ``tool_classes`` overrides all local hints; unlisted tools become
+    UNKNOWN when policy ``tool_classes`` was received. Without policy ``tool_classes``,
+    keeps the existing metadata/argument fallback defaulting to NON_IDEMPOTENT.
+    """
+    if tool_classes is not None:
+        tool_name = _resolve_tool_name(tool_instance)
+        policy_class = tool_classes.get(tool_name)
+        if policy_class is not None:
+            return normalize_operation_class(policy_class)
+        return OP_CLASS_UNKNOWN
+
     candidates: list[Any] = []
     if isinstance(config, dict):
         meta = config.get("metadata")
@@ -189,13 +208,57 @@ def _resolve_tool_operation_class(
     return OP_CLASS_NON_IDEMPOTENT
 
 
-def _is_mutating_tool(tool_instance: Any, operation_class: str, is_gated: bool) -> bool:
-    if is_gated or operation_class == OP_CLASS_NON_IDEMPOTENT:
+def _is_mutating_tool(
+    tool_instance: Any,
+    operation_class: str,
+    is_gated: bool,
+    *,
+    wildcard_gated: bool = False,
+) -> bool:
+    """Return True when TOOL_START should be flushed before tool execution (REQ-5.11)."""
+    if wildcard_gated and operation_class == OP_CLASS_READ_ONLY:
+        return False
+    if is_gated:
         return True
     tool_meta = getattr(tool_instance, "metadata", None)
     if isinstance(tool_meta, dict) and bool(tool_meta.get("mutating")):
         return True
     return bool(getattr(tool_instance, "mutating", False))
+
+
+def _format_gate_steer_text(raw_message: str) -> str:
+    """Prefix steering text with '[Agent Guardian] ' and cap total length at 4096 chars."""
+    if raw_message.startswith(STEER_GATE_PREFIX):
+        return raw_message[:MAX_STEER_MESSAGE_CHARS]
+    return f"{STEER_GATE_PREFIX}{raw_message}"[:MAX_STEER_MESSAGE_CHARS]
+
+
+def _is_tool_call_dict(tool_input: Any) -> bool:
+    """Return True when *tool_input* is a LangChain ToolCall dict carrying an 'id'."""
+    if not isinstance(tool_input, dict) or tool_input.get("id") is None:
+        return False
+    if tool_input.get("type") == "tool_call":
+        return True
+    return (
+        isinstance(tool_input.get("name"), str)
+        and isinstance(tool_input.get("args"), dict)
+        and set(tool_input.keys()) <= {"name", "args", "id", "type"}
+    )
+
+
+def _build_steer_tool_result(tool_input: Any, tool_name: str, steer_text: str) -> Any:
+    """Return a ToolMessage for ToolCall dict inputs (LangGraph ToolNode) or plain text otherwise."""
+    if _is_tool_call_dict(tool_input):
+        from langchain_core.messages import ToolMessage
+
+        call_name = tool_input.get("name")
+        resolved_name = str(call_name).strip() if isinstance(call_name, str) and call_name.strip() else tool_name
+        return ToolMessage(
+            content=steer_text,
+            tool_call_id=str(tool_input["id"]),
+            name=resolved_name,
+        )
+    return steer_text
 
 
 def _flush_tool_start_sync(worker: Any, timeout: float = 0.5) -> None:
@@ -229,8 +292,8 @@ def _enforce_tool_gate_directive(
     *,
     tool_name: str,
     corr_id: str,
-) -> None:
-    """Raise GuardianToolRejected unless directive explicitly approves or fail-opens (REQ-3.3, REQ-8.6)."""
+) -> str | None:
+    """Enforce a tool_gate directive: return None to run tool, steer text on STEER, or raise GuardianToolRejected."""
     if directive is None:
         raise GuardianToolRejected(
             tool_name,
@@ -240,7 +303,7 @@ def _enforce_tool_gate_directive(
         )
     if directive.is_fallback:
         if directive.should_proceed:
-            return
+            return None
         reason = directive.fail_mode.reason if directive.fail_mode is not None else "directive timeout"
         raise GuardianToolRejected(
             tool_name,
@@ -249,7 +312,17 @@ def _enforce_tool_gate_directive(
             correlation_id=corr_id,
         )
     if directive.action in {"APPROVE", "RESUME"}:
-        return
+        return None
+    if directive.action == "STEER":
+        steer_msg, steer_err = extract_steer_message(directive.parameters)
+        if steer_msg is None:
+            raise GuardianToolRejected(
+                tool_name,
+                action="STEER",
+                reason=steer_err or "missing STEER message",
+                correlation_id=corr_id,
+            )
+        return _format_gate_steer_text(steer_msg["content"])
     reason_param = directive.parameters.get("reason")
     reason_str = str(reason_param) if isinstance(reason_param, str) and reason_param.strip() else None
     raise GuardianToolRejected(
@@ -526,13 +599,28 @@ def _apply_langchain_patch(detected_ver: str | None) -> HookStatus:
                 try:
                     dc = get_active_directive_client(worker_ref) if proto_ver != "1.0" else None
                     is_gated = False
+                    wildcard_gated = False
+                    policy_tool_classes: dict[str, str] | None = None
                     if dc is not None:
                         dc.ensure_handshake_sync()
                         is_gated = dc.is_tool_gated(tool_name)
-                    tool_op_class = _resolve_tool_operation_class(self, normalized_args, config)
+                        wildcard_gated = dc.is_wildcard_gated()
+                        policy_tool_classes = dc.get_tool_classes_snapshot()
+                    tool_op_class = _resolve_tool_operation_class(
+                        self,
+                        normalized_args,
+                        config,
+                        tool_classes=policy_tool_classes,
+                    )
 
-                    # REQ-5.11: flush TOOL_START boundedly before a gated/mutating tool executes.
-                    if proto_ver != "1.0" and (is_gated or bool(getattr(self, "mutating", False))):
+                    # REQ-5.11: flush TOOL_START boundedly before a gated/mutating tool executes
+                    # (skip flush wait for READ_ONLY tools under wildcard '*' gating).
+                    if proto_ver != "1.0" and _is_mutating_tool(
+                        self,
+                        tool_op_class,
+                        is_gated,
+                        wildcard_gated=wildcard_gated,
+                    ):
                         _flush_tool_start_sync(worker_ref)
 
                     # REQ-3.3, REQ-8.6: pause at tool boundary ONLY when Supervisor marks tool as gated.
@@ -552,16 +640,27 @@ def _apply_langchain_patch(detected_ver: str | None) -> HookStatus:
                                     "node_name": get_current_node_name(),
                                     "graph_run_id": get_current_graph_run_id(),
                                 },
-                            }
+                            },
+                            timeout=dc.get_approval_timeout_sec(),
                         )
-                        _enforce_tool_gate_directive(
+                        steer_text = _enforce_tool_gate_directive(
                             gate_directive,
                             tool_name=tool_name,
                             corr_id=corr_id,
                         )
+                        if steer_text is not None:
+                            status = "ERROR"
+                            output_sample = _format_output_sample(steer_text)
+                            return _build_steer_tool_result(input, tool_name, steer_text)
 
                     # REQ-5.11: execute tool once; never auto-replay a tool.
-                    with tool_context(corr_id, step_id):
+                    with tool_context(
+                        corr_id,
+                        step_id,
+                        tool_name=tool_name,
+                        operation_class=tool_op_class,
+                        operation_id=operation_id,
+                    ):
                         result = _ORIGINAL_INVOKE(self, input, config=config, **kwargs)
                     status = "SUCCESS"
                     try:
@@ -647,13 +746,28 @@ def _apply_langchain_patch(detected_ver: str | None) -> HookStatus:
                 try:
                     dc = get_active_directive_client(worker_ref) if proto_ver != "1.0" else None
                     is_gated = False
+                    wildcard_gated = False
+                    policy_tool_classes: dict[str, str] | None = None
                     if dc is not None:
                         await dc.ensure_handshake_async()
                         is_gated = dc.is_tool_gated(tool_name)
-                    tool_op_class = _resolve_tool_operation_class(self, normalized_args, config)
+                        wildcard_gated = dc.is_wildcard_gated()
+                        policy_tool_classes = dc.get_tool_classes_snapshot()
+                    tool_op_class = _resolve_tool_operation_class(
+                        self,
+                        normalized_args,
+                        config,
+                        tool_classes=policy_tool_classes,
+                    )
 
-                    # REQ-5.11, REQ-2.6: non-blocking async flush of TOOL_START before gated/mutating tool.
-                    if proto_ver != "1.0" and (is_gated or bool(getattr(self, "mutating", False))):
+                    # REQ-5.11, REQ-2.6: non-blocking async flush of TOOL_START before gated/mutating tool
+                    # (skip flush wait for READ_ONLY tools under wildcard '*' gating).
+                    if proto_ver != "1.0" and _is_mutating_tool(
+                        self,
+                        tool_op_class,
+                        is_gated,
+                        wildcard_gated=wildcard_gated,
+                    ):
                         await _flush_tool_start_async(worker_ref)
 
                     # REQ-3.3, REQ-8.6, REQ-2.6: awaitable cancellation-safe pre-tool pause when gated.
@@ -673,15 +787,26 @@ def _apply_langchain_patch(detected_ver: str | None) -> HookStatus:
                                     "node_name": get_current_node_name(),
                                     "graph_run_id": get_current_graph_run_id(),
                                 },
-                            }
+                            },
+                            timeout=dc.get_approval_timeout_sec(),
                         )
-                        _enforce_tool_gate_directive(
+                        steer_text = _enforce_tool_gate_directive(
                             gate_directive,
                             tool_name=tool_name,
                             corr_id=corr_id,
                         )
+                        if steer_text is not None:
+                            status = "ERROR"
+                            output_sample = _format_output_sample(steer_text)
+                            return _build_steer_tool_result(input, tool_name, steer_text)
 
-                    with tool_context(corr_id, step_id):
+                    with tool_context(
+                        corr_id,
+                        step_id,
+                        tool_name=tool_name,
+                        operation_class=tool_op_class,
+                        operation_id=operation_id,
+                    ):
                         result = await _ORIGINAL_AINVOKE(self, input, config=config, **kwargs)
                     status = "SUCCESS"
                     try:

@@ -18,6 +18,11 @@ from agent_guardian.bootstrap.context import (
     current_step_id,
     get_current_graph_run_id,
     get_current_node_name,
+    get_current_tool_name,
+    get_current_tool_operation_class,
+    get_current_tool_operation_id,
+    in_sdk_context,
+    in_tool_context,
     is_canonical_owner,
 )
 from agent_guardian.bootstrap.directive_client import (
@@ -28,6 +33,7 @@ from agent_guardian.bootstrap.directive_client import (
     extract_steer_message,
     get_active_directive_client,
     is_recoverable_protocol_failure,
+    normalize_operation_class,
     validate_same_provider_fallback,
 )
 from agent_guardian.bootstrap.hook_report import (
@@ -414,12 +420,20 @@ def _apply_requests_patch(detected_ver: str | None) -> HookStatus:
                     parent_corr_id = current_correlation_id.get()
                     parent_step_id = current_step_id.get()
                     canonical = is_canonical_owner(OWNER_HTTP)
+                    in_tool_only = in_tool_context() and not in_sdk_context()
+                    tool_name = get_current_tool_name() if in_tool_only else None
+                    tool_op_class = get_current_tool_operation_class() if in_tool_only else None
+                    tool_op_id = get_current_tool_operation_id() if in_tool_only else None
                     start_time = time.perf_counter()
                 except Exception as exc:
                     log_telemetry_warning("Failed to initialize requests telemetry", exc)
                     parent_corr_id = None
                     parent_step_id = None
                     canonical = True
+                    in_tool_only = False
+                    tool_name = None
+                    tool_op_class = None
+                    tool_op_id = None
                     start_time = 0.0
 
                 status = "ERROR"
@@ -428,7 +442,8 @@ def _apply_requests_patch(detected_ver: str | None) -> HookStatus:
                 retry_after: str | None = None
                 worker_ref = _ACTIVE_WORKER
                 proto_ver = _worker_protocol_version(worker_ref)
-                dc = get_active_directive_client(worker_ref) if (canonical and proto_ver != "1.0") else None
+                can_recover = canonical or in_tool_only
+                dc = get_active_directive_client(worker_ref) if (can_recover and proto_ver != "1.0") else None
                 corr_id = str(uuid.uuid4())
                 active_request = request
 
@@ -446,7 +461,7 @@ def _apply_requests_patch(detected_ver: str | None) -> HookStatus:
                             status = "ERROR" if (http_status is not None and http_status >= 400) else "SUCCESS"
                             if (
                                 dc is None
-                                or not canonical
+                                or not can_recover
                                 or reissue_idx >= DEFAULT_MAX_DIRECTIVE_REISSUES
                                 or not is_recoverable_protocol_failure(http_status, None)
                             ):
@@ -460,7 +475,7 @@ def _apply_requests_patch(detected_ver: str | None) -> HookStatus:
                                 http_status, retry_after = _extract_response_metadata(err_resp)
                             if (
                                 dc is None
-                                or not canonical
+                                or not can_recover
                                 or reissue_idx >= DEFAULT_MAX_DIRECTIVE_REISSUES
                                 or not isinstance(exc, Exception)
                                 or not is_recoverable_protocol_failure(http_status, error_class)
@@ -470,11 +485,27 @@ def _apply_requests_patch(detected_ver: str | None) -> HookStatus:
                         _, host, path, _ = _extract_prepared_request_details(active_request)
                         provider = infer_requests_provider(host, protocol_version=proto_ver)
                         cur_model = _extract_requests_model(active_request)
+                        recovery_op_class = (
+                            normalize_operation_class(tool_op_class)
+                            if in_tool_only
+                            else OP_CLASS_READ_ONLY
+                        )
+                        op_context: dict[str, Any] = {
+                            "step_id": parent_step_id,
+                            "parent_correlation_id": parent_corr_id,
+                            "node_name": get_current_node_name(),
+                            "graph_run_id": get_current_graph_run_id(),
+                            "host": host,
+                            "path": path,
+                        }
+                        if in_tool_only:
+                            op_context["tool_name"] = tool_name
+                            op_context["operation_id"] = tool_op_id
                         directive = dc.request_directive_sync(
                             {
                                 "kind": "protocol_recovery",
                                 "correlation_id": corr_id,
-                                "operation_class": OP_CLASS_READ_ONLY,
+                                "operation_class": recovery_op_class,
                                 "error_class": error_class,
                                 "http_status": http_status,
                                 "retry_after": retry_after,
@@ -482,14 +513,7 @@ def _apply_requests_patch(detected_ver: str | None) -> HookStatus:
                                 "provider": provider,
                                 "transport": "requests",
                                 "attempt": reissue_idx + 1,
-                                "operation_context": {
-                                    "step_id": parent_step_id,
-                                    "parent_correlation_id": parent_corr_id,
-                                    "node_name": get_current_node_name(),
-                                    "graph_run_id": get_current_graph_run_id(),
-                                    "host": host,
-                                    "path": path,
-                                },
+                                "operation_context": op_context,
                             }
                         )
                         if directive is None or directive.is_fallback:
@@ -498,12 +522,17 @@ def _apply_requests_patch(detected_ver: str | None) -> HookStatus:
                             return response
 
                         if directive.action == "RETRY":
+                            # Safety belt: inside a tool, only READ_ONLY calls may be retried automatically.
+                            if in_tool_only and recovery_op_class != OP_CLASS_READ_ONLY:
+                                if caught_exc is not None:
+                                    raise caught_exc
+                                return response
                             delay_sec = clamp_retry_delay_sec(directive.parameters)
                             if delay_sec > 0.0:
                                 time.sleep(delay_sec)
                             continue
 
-                        if directive.action in {"FALLBACK_MODEL", "STEER"}:
+                        if not in_tool_only and directive.action in {"FALLBACK_MODEL", "STEER"}:
                             rewritten = _apply_requests_directive_rewrite(
                                 active_request,
                                 directive,

@@ -127,6 +127,11 @@ class _FakeDirectiveTCPHandler(socketserver.StreamRequestHandler):
                 "protocol_version": chosen_version,
                 "gated_tools": list(server.gated_tools),
             }
+            # INTEGRATION(M1 -> M1): optional HELLO_ACK policy fields for M1-04 tests.
+            if server.tool_classes is not None:
+                ack_ok["tool_classes"] = server.tool_classes
+            if server.approval_timeout_sec is not None:
+                ack_ok["approval_timeout_sec"] = server.approval_timeout_sec
             self.wfile.write(encode(ack_ok))
             self.wfile.flush()
 
@@ -176,6 +181,8 @@ class FakeSupervisor(socketserver.ThreadingTCPServer):
         expected_token: str | None = None,
         forced_version: str | None = None,
         gated_tools: list[str] | None = None,
+        tool_classes: Any = None,  # INTEGRATION(M1 -> M1)
+        approval_timeout_sec: Any = None,  # INTEGRATION(M1 -> M1)
         default_delay_sec: float = 0.0,
         handler: DirectiveHandler | None = None,
         require_telemetry_auth: bool = False,
@@ -183,6 +190,8 @@ class FakeSupervisor(socketserver.ThreadingTCPServer):
         self.expected_token = expected_token
         self.forced_version = forced_version
         self.gated_tools: list[str] = list(gated_tools or [])
+        self.tool_classes = tool_classes  # INTEGRATION(M1 -> M1)
+        self.approval_timeout_sec = approval_timeout_sec  # INTEGRATION(M1 -> M1)
         self.default_delay_sec = float(default_delay_sec)
         self._handler = handler
         self.require_telemetry_auth = bool(require_telemetry_auth)

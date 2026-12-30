@@ -43,6 +43,8 @@ from agent_guardian.contract import SUPPORTED_PROTOCOL_VERSIONS
 
 
 DEFAULT_DIRECTIVE_TIMEOUT_SEC = 30.0  # SRS 5.1: directive timeout defaults to 30 seconds
+MIN_APPROVAL_TIMEOUT_SEC = 1.0
+MAX_APPROVAL_TIMEOUT_SEC = 3600.0
 DEFAULT_MAX_RETRIES = 1
 MAX_CONSUMED_IDS = 4096
 DEFAULT_MAX_DIRECTIVE_REISSUES = 3  # Local safety ceiling against directive retry loops (REQ-2.4)
@@ -353,6 +355,38 @@ def parse_directive_timeout(
     if not math.isfinite(parsed) or parsed <= 0.0:
         return default
     return parsed
+
+
+def parse_approval_timeout(
+    value: Any,
+    default: float = DEFAULT_DIRECTIVE_TIMEOUT_SEC,
+) -> float:
+    """Validate optional HELLO_ACK approval_timeout_sec in [1, 3600], falling back to default."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return default
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < MIN_APPROVAL_TIMEOUT_SEC or parsed > MAX_APPROVAL_TIMEOUT_SEC:
+        return default
+    return parsed
+
+
+def parse_tool_classes(raw_value: Any) -> dict[str, str] | None:
+    """Validate optional HELLO_ACK tool_classes mapping, ignoring non-dict values and bad entries."""
+    if not isinstance(raw_value, dict):
+        return None
+    validated: dict[str, str] = {}
+    for raw_name, raw_cls in raw_value.items():
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        if not isinstance(raw_cls, str) or not raw_cls.strip():
+            continue
+        candidate = raw_cls.strip().upper().replace("-", "_")
+        if candidate == OP_CLASS_IDEMPOTENT_MUTATION:
+            candidate = OP_CLASS_IDEMPOTENT
+        if candidate not in VALID_OPERATION_CLASSES:
+            continue
+        validated[raw_name.strip()] = candidate
+    return validated
 
 
 def normalize_loss_policy(raw_policy: str | None) -> str:
@@ -717,6 +751,8 @@ class DirectiveClient:
         )
         self.negotiated_version: str | None = None
         self.gated_tools: frozenset[str] = parse_gated_tools(raw_initial_gated)
+        self.tool_classes: dict[str, str] | None = None
+        self.approval_timeout_sec: float = self.default_timeout
         self.auth_rejected: bool = False
         self.supervision_lost: bool = False
 
@@ -742,6 +778,21 @@ class DirectiveClient:
             return False
         with self._state_lock:
             return name in self.gated_tools or "*" in self.gated_tools
+
+    def is_wildcard_gated(self) -> bool:
+        """Return True when the Supervisor gated every tool via '*'."""
+        with self._state_lock:
+            return "*" in self.gated_tools
+
+    def get_tool_classes_snapshot(self) -> dict[str, str] | None:
+        """Return a shallow copy of validated policy tool_classes, or None if not received."""
+        with self._state_lock:
+            return dict(self.tool_classes) if self.tool_classes is not None else None
+
+    def get_approval_timeout_sec(self) -> float:
+        """Return validated approval timeout for tool_gate requests (defaults to default_timeout)."""
+        with self._state_lock:
+            return self.approval_timeout_sec
 
     def _maybe_update_gated_tools(self, raw_frame: dict[str, Any]) -> None:
         """Update gated_tools if a Supervisor frame dynamically supplies a fresh list."""
@@ -846,10 +897,20 @@ class DirectiveClient:
             if isinstance(raw_gated, list)
             else frozenset()
         )
+        parsed_tool_classes = parse_tool_classes(reply.get("tool_classes"))
+        parsed_approval_timeout = parse_approval_timeout(
+            reply.get("approval_timeout_sec"),
+            default=self.default_timeout,
+        )
 
         with self._state_lock:
             self.negotiated_version = chosen
             self.gated_tools = gated_set
+            if parsed_tool_classes is not None:
+                self.tool_classes = parsed_tool_classes
+            elif "tool_classes" not in reply:
+                self.tool_classes = None
+            self.approval_timeout_sec = parsed_approval_timeout
             self.auth_rejected = False
             self._handshake_attempted = True
 
@@ -988,8 +1049,11 @@ class DirectiveClient:
         timeout: float | None = None,
     ) -> Directive | None:
         """Request a Supervisor directive synchronously with strict timeout & bounded retries (REQ-5.6..5.10)."""
-        eff_timeout = parse_directive_timeout(timeout, default=self.default_timeout)
-        deadline = time.monotonic() + eff_timeout
+        req_start = time.monotonic()
+        is_tool_gate = isinstance(request, dict) and request.get("kind") == "tool_gate"
+        default_for_req = self.get_approval_timeout_sec() if is_tool_gate else self.default_timeout
+        eff_timeout = parse_directive_timeout(timeout, default=default_for_req)
+        deadline = req_start + eff_timeout
         _, corr_id, op_class = self._prepare_request_envelope(request)
 
         with self._sync_io_lock:
@@ -1004,6 +1068,8 @@ class DirectiveClient:
                 try:
                     if self._sync_sock is None:
                         self._sync_sock = self._connect_sync_with_deadline(deadline)
+                        if timeout is None and is_tool_gate:
+                            deadline = req_start + self.get_approval_timeout_sec()
 
                     # Rebuild envelope after handshake so negotiated_version is reflected
                     envelope, corr_id, op_class = self._prepare_request_envelope(request)
@@ -1162,8 +1228,11 @@ class DirectiveClient:
         timeout: float | None = None,
     ) -> Directive | None:
         """Request a Supervisor directive asynchronously without blocking the event loop (REQ-5.6..5.10)."""
-        eff_timeout = parse_directive_timeout(timeout, default=self.default_timeout)
-        deadline = time.monotonic() + eff_timeout
+        req_start = time.monotonic()
+        is_tool_gate = isinstance(request, dict) and request.get("kind") == "tool_gate"
+        default_for_req = self.get_approval_timeout_sec() if is_tool_gate else self.default_timeout
+        eff_timeout = parse_directive_timeout(timeout, default=default_for_req)
+        deadline = req_start + eff_timeout
         _, corr_id, op_class = self._prepare_request_envelope(request)
         lock = self._get_async_lock()
 
@@ -1179,6 +1248,8 @@ class DirectiveClient:
                 try:
                     if self._async_reader is None or self._async_writer is None:
                         self._async_reader, self._async_writer = await self._connect_async_with_deadline(deadline)
+                        if timeout is None and is_tool_gate:
+                            deadline = req_start + self.get_approval_timeout_sec()
 
                     envelope, corr_id, op_class = self._prepare_request_envelope(request)
                     frame = encode_frame(envelope)
